@@ -1,0 +1,8 @@
+http:
+  addr: ":8087"
+  timeout: 10s
+
+log:
+  level: info
+
+task: {}

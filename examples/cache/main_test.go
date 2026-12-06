@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +9,7 @@ import (
 	"time"
 
 	"github.com/smallnest/matex/pkg/core/httpx"
+	"github.com/smallnest/matex/pkg/core/jsonx"
 	"github.com/smallnest/matex/pkg/core/obs"
 	"github.com/smallnest/matex/pkg/core/redistest"
 	"github.com/smallnest/matex/pkg/core/verticle"
@@ -178,7 +178,7 @@ func TestConfigDefaultsAndStats(t *testing.T) {
 			SourceReads int `json:"source_reads"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+	if err := jsonx.Unmarshal(rec.Body.Bytes(), &env); err != nil {
 		t.Fatal(err)
 	}
 	if env.Data.SourceReads != 0 {

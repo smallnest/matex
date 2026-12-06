@@ -1,0 +1,16 @@
+# examples/queue 的配置。
+
+http:
+  addr: ":8090"
+  timeout: 10s
+
+log:
+  level: info
+
+db:
+  driver: sqlite
+  dsn: "file:queue-example?mode=memory&cache=shared"
+
+queuedemo:
+  worker_concurrency: 4
+  poll_interval: 200ms

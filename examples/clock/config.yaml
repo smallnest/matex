@@ -1,0 +1,9 @@
+# 框架段 + 空的 clock 服务段；服务段 key 必须等于 Service.Name()。
+http:
+  addr: ":8086"
+  timeout: 10s
+
+log:
+  level: info
+
+clock: {}

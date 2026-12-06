@@ -1,10 +1,10 @@
 package llm
 
 import (
-	"encoding/json"
 	"strings"
 
 	"github.com/smallnest/matex/pkg/core/errs"
+	"github.com/smallnest/matex/pkg/core/jsonx"
 )
 
 // The parseXRequest functions read a protocol's *request* body back into a
@@ -40,9 +40,9 @@ func parseChatRequest(body []byte) (*Request, error) {
 	var raw struct {
 		Model    string `json:"model"`
 		Messages []struct {
-			Role       string          `json:"role"`
-			Content    json.RawMessage `json:"content"`
-			ToolCallID string          `json:"tool_call_id"`
+			Role       string      `json:"role"`
+			Content    jsonx.Value `json:"content"`
+			ToolCallID string      `json:"tool_call_id"`
 			ToolCalls  []struct {
 				ID       string `json:"id"`
 				Function struct {
@@ -57,14 +57,14 @@ func parseChatRequest(body []byte) (*Request, error) {
 		Stop        []string `json:"stop"`
 		Tools       []struct {
 			Function struct {
-				Name        string          `json:"name"`
-				Description string          `json:"description"`
-				Parameters  json.RawMessage `json:"parameters"`
+				Name        string      `json:"name"`
+				Description string      `json:"description"`
+				Parameters  jsonx.Value `json:"parameters"`
 			} `json:"function"`
 		} `json:"tools"`
-		ToolChoice json.RawMessage `json:"tool_choice"`
+		ToolChoice jsonx.Value `json:"tool_choice"`
 	}
-	if err := json.Unmarshal(body, &raw); err != nil {
+	if err := jsonx.Unmarshal(body, &raw); err != nil {
 		return nil, err
 	}
 	r := &Request{Model: raw.Model, MaxTokens: raw.MaxTokens, Temperature: raw.Temperature, TopP: raw.TopP, Stop: raw.Stop}
@@ -97,12 +97,12 @@ func parseResponsesRequest(body []byte) (*Request, error) {
 		Model  string `json:"model"`
 		System string `json:"instructions"`
 		Input  []struct {
-			Type      string          `json:"type"`
-			Role      string          `json:"role"`
-			CallID    string          `json:"call_id"`
-			Name      string          `json:"name"`
-			Arguments json.RawMessage `json:"arguments"`
-			Output    string          `json:"output"`
+			Type      string      `json:"type"`
+			Role      string      `json:"role"`
+			CallID    string      `json:"call_id"`
+			Name      string      `json:"name"`
+			Arguments jsonx.Value `json:"arguments"`
+			Output    string      `json:"output"`
 			Content   []struct {
 				Type string `json:"type"`
 				Text string `json:"text"`
@@ -112,13 +112,13 @@ func parseResponsesRequest(body []byte) (*Request, error) {
 		Temperature *float64 `json:"temperature"`
 		TopP        *float64 `json:"top_p"`
 		Tools       []struct {
-			Name        string          `json:"name"`
-			Description string          `json:"description"`
-			Parameters  json.RawMessage `json:"parameters"`
+			Name        string      `json:"name"`
+			Description string      `json:"description"`
+			Parameters  jsonx.Value `json:"parameters"`
 		} `json:"tools"`
-		ToolChoice json.RawMessage `json:"tool_choice"`
+		ToolChoice jsonx.Value `json:"tool_choice"`
 	}
-	if err := json.Unmarshal(body, &raw); err != nil {
+	if err := jsonx.Unmarshal(body, &raw); err != nil {
 		return nil, err
 	}
 	r := &Request{Model: raw.Model, System: raw.System, MaxTokens: raw.MaxTokens, Temperature: raw.Temperature, TopP: raw.TopP}
@@ -161,13 +161,13 @@ func parseAnthropicRequest(body []byte) (*Request, error) {
 		Messages []struct {
 			Role    string `json:"role"`
 			Content []struct {
-				Type      string          `json:"type"`
-				Text      string          `json:"text"`
-				ID        string          `json:"id"`
-				Name      string          `json:"name"`
-				Input     json.RawMessage `json:"input"`
-				ToolUseID string          `json:"tool_use_id"`
-				Content   json.RawMessage `json:"content"`
+				Type      string      `json:"type"`
+				Text      string      `json:"text"`
+				ID        string      `json:"id"`
+				Name      string      `json:"name"`
+				Input     jsonx.Value `json:"input"`
+				ToolUseID string      `json:"tool_use_id"`
+				Content   jsonx.Value `json:"content"`
 			} `json:"content"`
 		} `json:"messages"`
 		MaxTokens   int      `json:"max_tokens"`
@@ -175,13 +175,13 @@ func parseAnthropicRequest(body []byte) (*Request, error) {
 		TopP        *float64 `json:"top_p"`
 		Stop        []string `json:"stop_sequences"`
 		Tools       []struct {
-			Name        string          `json:"name"`
-			Description string          `json:"description"`
-			InputSchema json.RawMessage `json:"input_schema"`
+			Name        string      `json:"name"`
+			Description string      `json:"description"`
+			InputSchema jsonx.Value `json:"input_schema"`
 		} `json:"tools"`
-		ToolChoice json.RawMessage `json:"tool_choice"`
+		ToolChoice jsonx.Value `json:"tool_choice"`
 	}
-	if err := json.Unmarshal(body, &raw); err != nil {
+	if err := jsonx.Unmarshal(body, &raw); err != nil {
 		return nil, err
 	}
 	r := &Request{Model: raw.Model, System: raw.System, MaxTokens: raw.MaxTokens, Temperature: raw.Temperature, TopP: raw.TopP, Stop: raw.Stop}
@@ -235,22 +235,22 @@ func parseGeminiRequest(body []byte) (*Request, error) {
 			Parts []struct {
 				Text         string `json:"text"`
 				FunctionCall struct {
-					ID   string          `json:"id"`
-					Name string          `json:"name"`
-					Args json.RawMessage `json:"args"`
+					ID   string      `json:"id"`
+					Name string      `json:"name"`
+					Args jsonx.Value `json:"args"`
 				} `json:"functionCall"`
 				FunctionResponse struct {
-					ID       string          `json:"id"`
-					Name     string          `json:"name"`
-					Response json.RawMessage `json:"response"`
+					ID       string      `json:"id"`
+					Name     string      `json:"name"`
+					Response jsonx.Value `json:"response"`
 				} `json:"functionResponse"`
 			} `json:"parts"`
 		} `json:"contents"`
 		Tools []struct {
 			FunctionDeclarations []struct {
-				Name        string          `json:"name"`
-				Description string          `json:"description"`
-				Parameters  json.RawMessage `json:"parameters"`
+				Name        string      `json:"name"`
+				Description string      `json:"description"`
+				Parameters  jsonx.Value `json:"parameters"`
 			} `json:"functionDeclarations"`
 		} `json:"tools"`
 		ToolConfig struct {
@@ -266,7 +266,7 @@ func parseGeminiRequest(body []byte) (*Request, error) {
 			StopSequences   []string `json:"stopSequences"`
 		} `json:"generationConfig"`
 	}
-	if err := json.Unmarshal(body, &raw); err != nil {
+	if err := jsonx.Unmarshal(body, &raw); err != nil {
 		return nil, err
 	}
 	r := &Request{Model: "", MaxTokens: raw.GenerationConfig.MaxOutputTokens, Stop: raw.GenerationConfig.StopSequences}
@@ -324,19 +324,19 @@ func parseGeminiRequest(body []byte) (*Request, error) {
 
 // contentText flattens a chat-style content value — a plain string or an array
 // of typed parts — to its text.
-func contentText(raw json.RawMessage) string {
+func contentText(raw jsonx.Value) string {
 	if len(raw) == 0 {
 		return ""
 	}
 	var s string
-	if err := json.Unmarshal(raw, &s); err == nil {
+	if err := jsonx.Unmarshal(raw, &s); err == nil {
 		return s
 	}
 	var parts []struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
 	}
-	if err := json.Unmarshal(raw, &parts); err == nil {
+	if err := jsonx.Unmarshal(raw, &parts); err == nil {
 		var b strings.Builder
 		for _, p := range parts {
 			if p.Type == "text" {
@@ -350,12 +350,12 @@ func contentText(raw json.RawMessage) string {
 
 // schemaObject decodes a wire tool schema into a plain value (a map), nil when
 // the wire carried none. Builders marshal it back as-is.
-func schemaObject(raw json.RawMessage) any {
+func schemaObject(raw jsonx.Value) any {
 	if len(raw) == 0 {
 		return nil
 	}
 	var v any
-	if err := json.Unmarshal(raw, &v); err != nil {
+	if err := jsonx.Unmarshal(raw, &v); err != nil {
 		return nil
 	}
 	return v
@@ -363,26 +363,26 @@ func schemaObject(raw json.RawMessage) any {
 
 // argsString normalizes a wire call's arguments — JSON string or object — to a
 // JSON string.
-func argsString(raw json.RawMessage) string {
+func argsString(raw jsonx.Value) string {
 	if len(raw) == 0 {
 		return ""
 	}
 	var s string
-	if err := json.Unmarshal(raw, &s); err == nil {
+	if err := jsonx.Unmarshal(raw, &s); err == nil {
 		return s
 	}
 	return compactJSON(raw)
 }
 
 // responseOutput extracts the text a Gemini functionResponse returned.
-func responseOutput(raw json.RawMessage) string {
+func responseOutput(raw jsonx.Value) string {
 	if len(raw) == 0 {
 		return ""
 	}
 	var obj struct {
 		Output string `json:"output"`
 	}
-	if err := json.Unmarshal(raw, &obj); err == nil && obj.Output != "" {
+	if err := jsonx.Unmarshal(raw, &obj); err == nil && obj.Output != "" {
 		return obj.Output
 	}
 	return compactJSON(raw)
@@ -390,12 +390,12 @@ func responseOutput(raw json.RawMessage) string {
 
 // toolChoiceFromWire reads a protocol's tool_choice value back into the
 // canonical "auto" | "none" | "required" | "name:<tool>" form.
-func toolChoiceFromWire(raw json.RawMessage) string {
+func toolChoiceFromWire(raw jsonx.Value) string {
 	if len(raw) == 0 {
 		return ""
 	}
 	var s string
-	if err := json.Unmarshal(raw, &s); err == nil {
+	if err := jsonx.Unmarshal(raw, &s); err == nil {
 		switch s {
 		case "any":
 			return "required"
@@ -410,7 +410,7 @@ func toolChoiceFromWire(raw json.RawMessage) string {
 			Name string `json:"name"`
 		} `json:"function"`
 	}
-	if err := json.Unmarshal(raw, &obj); err == nil {
+	if err := jsonx.Unmarshal(raw, &obj); err == nil {
 		if obj.Function.Name != "" {
 			return "name:" + obj.Function.Name
 		}

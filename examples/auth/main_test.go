@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +9,7 @@ import (
 
 	"github.com/smallnest/matex/pkg/core/auth"
 	"github.com/smallnest/matex/pkg/core/httpx"
+	"github.com/smallnest/matex/pkg/core/jsonx"
 )
 
 const testSecret = "test-secret-for-authdemo"
@@ -59,7 +59,7 @@ func login(t *testing.T, h http.Handler, user, pass string) string {
 			Token string `json:"token"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+	if err := jsonx.Unmarshal(rec.Body.Bytes(), &env); err != nil {
 		t.Fatal(err)
 	}
 	if env.Data.Token == "" {

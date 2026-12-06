@@ -2,7 +2,6 @@ package llm
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +9,7 @@ import (
 	"time"
 
 	"github.com/smallnest/matex/pkg/core/errs"
+	"github.com/smallnest/matex/pkg/core/jsonx"
 )
 
 func TestToJev(t *testing.T) {
@@ -85,10 +85,10 @@ func TestJevHappyPath(t *testing.T) {
 			return
 		}
 		var body struct {
-			Model     string          `json:"model"`
-			Questions json.RawMessage `json:"questions"`
+			Model     string      `json:"model"`
+			Questions jsonx.Value `json:"questions"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Model != "jev-latest" || len(body.Questions) == 0 {
+		if err := jsonx.Decode(r.Body, &body); err != nil || body.Model != "jev-latest" || len(body.Questions) == 0 {
 			http.Error(w, "bad body", http.StatusBadRequest)
 			return
 		}
@@ -135,7 +135,7 @@ func TestJevVercelEval(t *testing.T) {
 			Model     string         `json:"model"`
 			Questions map[string]any `json:"questions"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Model != "" {
+		if err := jsonx.Decode(r.Body, &body); err != nil || body.Model != "" {
 			http.Error(w, "model must ride in the header", http.StatusBadRequest)
 			return
 		}
@@ -176,10 +176,10 @@ func TestJevCloudflare(t *testing.T) {
 			return
 		}
 		var env struct {
-			Model string          `json:"model"`
-			Input json.RawMessage `json:"input"`
+			Model string      `json:"model"`
+			Input jsonx.Value `json:"input"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&env); err != nil {
+		if err := jsonx.Decode(r.Body, &env); err != nil {
 			http.Error(w, "bad envelope", http.StatusBadRequest)
 			return
 		}

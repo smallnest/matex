@@ -8,12 +8,13 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
+
+	"github.com/smallnest/matex/pkg/core/jsonx"
 )
 
 // defaultPoolSize mirrors the "pool_size" struct tag; keep in sync.
@@ -75,7 +76,7 @@ func (c *Client) Close() error { return c.c.Close() }
 
 // SetJSON marshals v and stores it with a TTL.
 func (c *Client) SetJSON(ctx context.Context, key string, v any, ttl time.Duration) error {
-	b, err := json.Marshal(v)
+	b, err := jsonx.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("redis: marshal %s: %w", key, err)
 	}
@@ -96,7 +97,7 @@ func GetJSON[T any](ctx context.Context, c *Client, key string) (v T, ok bool, e
 	if err != nil {
 		return v, false, fmt.Errorf("redis: get %s: %w", key, err)
 	}
-	if err := json.Unmarshal(b, &v); err != nil {
+	if err := jsonx.Unmarshal(b, &v); err != nil {
 		return v, false, fmt.Errorf("redis: unmarshal %s: %w", key, err)
 	}
 	return v, true, nil

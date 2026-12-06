@@ -27,16 +27,22 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"runtime/debug"
+	"slices"
 	"strconv"
+	"strings"
+	"sync"
+	"text/tabwriter"
 	"time"
 
 	"github.com/smallnest/matex/pkg/core/errs"
+	"github.com/smallnest/matex/pkg/core/jsonx"
 	"github.com/smallnest/matex/pkg/core/obs"
+	"github.com/smallnest/matex/pkg/core/once"
 )
 
 // Config configures the HTTP server.
@@ -87,6 +93,18 @@ type Server struct {
 
 	mws    []Middleware      // envelope middleware, applied per route
 	outers []OuterMiddleware // net/http middleware, applied around the mux
+
+	mu     sync.Mutex
+	routes []Route // what Handle/HandleRaw registered, for Routes
+}
+
+// Route is one registered route, as reported by Server.Routes.
+type Route struct {
+	// Method is the HTTP method ("GET", "POST", ...). It is empty for a
+	// HandleRaw pattern that names no method, which matches them all.
+	Method string
+	// Pattern is the ServeMux pattern, e.g. "/api/v1/users/{id}".
+	Pattern string
 }
 
 // New creates a Server with /healthz, /readyz and (if metrics are
@@ -124,6 +142,7 @@ func New(cfg Config, opts ...Option) *Server {
 // this call guards the route.
 func (s *Server) Handle(method, pattern string, h HandlerFunc) {
 	s.mux.HandleFunc(method+" "+pattern, s.wrap(s.apply(h)))
+	s.recordRoute(method, pattern)
 }
 
 // HandleRaw registers a raw http.HandlerFunc (escape hatch for
@@ -132,6 +151,44 @@ func (s *Server) Handle(method, pattern string, h HandlerFunc) {
 // HandlerFunc type.
 func (s *Server) HandleRaw(pattern string, h http.HandlerFunc) {
 	s.mux.HandleFunc(pattern, h)
+	method, rest := "", strings.TrimSpace(pattern)
+	if i := strings.IndexAny(rest, " \t"); i >= 0 {
+		method = rest[:i]
+		rest = strings.TrimLeft(rest[i:], " \t")
+	}
+	s.recordRoute(method, rest)
+}
+
+func (s *Server) recordRoute(method, pattern string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.routes = append(s.routes, Route{Method: method, Pattern: pattern})
+}
+
+// Routes returns every route registered via Handle or HandleRaw, in
+// registration order (built-in probes and metrics are excluded). net/http's
+// mux cannot be introspected, so the server keeps its own list; it is what
+// a route:list command, a startup log or a test that checks the API
+// surface reads.
+func (s *Server) Routes() []Route {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.routes)
+}
+
+// WriteRoutes prints the registered routes as an aligned table.
+func (s *Server) WriteRoutes(w io.Writer) error {
+	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
+	for _, r := range s.Routes() {
+		method := r.Method
+		if method == "" {
+			method = "*"
+		}
+		if _, err := fmt.Fprintf(tw, "%s\t%s\n", method, r.Pattern); err != nil {
+			return err
+		}
+	}
+	return tw.Flush()
 }
 
 // Addr returns the listen address.
@@ -209,8 +266,11 @@ func (s *Server) wrap(h HandlerFunc) http.HandlerFunc {
 		// as a timeout. Detached, the handler keeps running after we answer,
 		// so its effect (and idempotency outcome) completes instead of being
 		// killed mid-write, and a duplicated request replays the truth.
+		// The once scope lasts exactly as long as the request: values
+		// memoized through pkg/core/once are shared by middleware and
+		// handler, and by nothing after them.
 		ctx, cancel := context.WithTimeout(
-			context.WithoutCancel(obs.WithTraceID(spanCtx, traceID)), s.cfg.Timeout)
+			once.WithScope(context.WithoutCancel(obs.WithTraceID(spanCtx, traceID))), s.cfg.Timeout)
 		defer cancel()
 
 		type result struct {
@@ -263,7 +323,11 @@ func (s *Server) writeError(ctx context.Context, w http.ResponseWriter, err erro
 	if status >= 500 {
 		obs.Log(ctx).Error("request failed", "err", err, "status", status)
 	}
-	writeJSON(w, status, envelope{Code: code, Msg: msg})
+	// An error may carry structured details for the client (which fields
+	// failed validation, for instance). They travel in "data"; without
+	// any, "data" stays null as before.
+	details, _ := errs.DetailsOf(err)
+	writeJSON(w, status, envelope{Code: code, Msg: msg, Data: details})
 }
 
 type envelope struct {
@@ -283,7 +347,7 @@ func writeData(w http.ResponseWriter, data any) {
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(v)
+	_ = jsonx.Encode(w, v)
 }
 
 // maxTraceIDLen bounds an echoed X-Request-ID (W3C trace ids are 32 hex
@@ -324,7 +388,7 @@ func newTraceID() string {
 // ReadJSON decodes the request body into v (body size already limited
 // by the server). Errors are ready to be wrapped into errs.Invalid.
 func ReadJSON(r *http.Request, v any) error {
-	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
+	if err := jsonx.Decode(r.Body, v); err != nil {
 		return fmt.Errorf("read json body: %w", err)
 	}
 	return nil

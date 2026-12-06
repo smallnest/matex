@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -10,6 +9,7 @@ import (
 
 	"github.com/smallnest/matex/pkg/core/cron"
 	"github.com/smallnest/matex/pkg/core/httpx"
+	"github.com/smallnest/matex/pkg/core/jsonx"
 	"github.com/smallnest/matex/pkg/core/obs"
 	"github.com/smallnest/matex/pkg/core/redistest"
 	"github.com/smallnest/matex/pkg/core/verticle"
@@ -224,7 +224,7 @@ func TestJobsEndpointReportsCounters(t *testing.T) {
 			} `json:"jobs"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+	if err := jsonx.Unmarshal(rec.Body.Bytes(), &env); err != nil {
 		t.Fatal(err)
 	}
 	if got := env.Data.Jobs["heartbeat"].Runs; got != 2 {

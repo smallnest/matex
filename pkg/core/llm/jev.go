@@ -10,12 +10,12 @@ package llm
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 
 	"github.com/smallnest/matex/pkg/core/errs"
+	"github.com/smallnest/matex/pkg/core/jsonx"
 )
 
 // Question is one typed question Jev answers. Type is "noul" (yes/no, how
@@ -103,7 +103,7 @@ func (r DecideRequest) ToJev() ([]byte, error) {
 		}
 		out["questions"] = qs
 	}
-	return json.Marshal(out)
+	return jsonx.Marshal(out)
 }
 
 // ParseJev parses a System One reply.
@@ -123,7 +123,7 @@ func ParseJev(body []byte) (*DecideResponse, error) {
 			Output int `json:"output_tokens"`
 		} `json:"usage"`
 	}
-	if err := json.Unmarshal(body, &raw); err != nil {
+	if err := jsonx.Unmarshal(body, &raw); err != nil {
 		return nil, err
 	}
 	out := &DecideResponse{Model: raw.Model}
@@ -216,7 +216,7 @@ func jevAsk(via JevVia, model string, body []byte) []byte {
 		return body
 	}
 	var q map[string]any
-	if json.Unmarshal(body, &q) != nil {
+	if jsonx.Unmarshal(body, &q) != nil {
 		return body
 	}
 	delete(q, "model")
@@ -229,10 +229,10 @@ func jevAsk(via JevVia, model string, body []byte) []byte {
 				}
 			}
 		}
-		b, _ := json.Marshal(q)
+		b, _ := jsonx.Marshal(q)
 		return b
 	case JevViaCloudflare:
-		b, _ := json.Marshal(map[string]any{"model": model, "input": q})
+		b, _ := jsonx.Marshal(map[string]any{"model": model, "input": q})
 		return b
 	}
 	return body
@@ -245,9 +245,9 @@ func jevAnswer(via JevVia, b []byte) ([]byte, error) {
 	switch via {
 	case JevViaCloudflare:
 		var env struct {
-			Result json.RawMessage `json:"result"`
+			Result jsonx.Value `json:"result"`
 		}
-		if err := json.Unmarshal(b, &env); err != nil || len(env.Result) == 0 {
+		if err := jsonx.Unmarshal(b, &env); err != nil || len(env.Result) == 0 {
 			return nil, errors.New("no result in Cloudflare answer")
 		}
 		return env.Result, nil
@@ -260,7 +260,7 @@ func jevAnswer(via JevVia, b []byte) ([]byte, error) {
 				Output int `json:"outputTokens"`
 			} `json:"usage"`
 		}
-		if err := json.Unmarshal(b, &v); err != nil || v.Answers == nil {
+		if err := jsonx.Unmarshal(b, &v); err != nil || v.Answers == nil {
 			return b, nil // not the evaluation shape; pass it through
 		}
 		for _, a := range v.Answers {
@@ -274,7 +274,7 @@ func jevAnswer(via JevVia, b []byte) ([]byte, error) {
 				}
 			}
 		}
-		out, err := json.Marshal(map[string]any{
+		out, err := jsonx.Marshal(map[string]any{
 			"model": v.Model, "answers": v.Answers,
 			"usage": map[string]int{"input_tokens": v.Usage.Input, "output_tokens": v.Usage.Output},
 		})

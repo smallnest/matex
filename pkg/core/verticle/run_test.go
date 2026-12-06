@@ -1,6 +1,7 @@
 package verticle
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -207,5 +209,45 @@ func TestRunDoesNotListenOnRPCAddressesWithoutARegistrar(t *testing.T) {
 	cancel()
 	if err := <-errCh; err != nil {
 		t.Fatalf("Run = %v", err)
+	}
+}
+
+type setupDependentService struct {
+	ready  bool
+	closed atomic.Bool
+}
+
+func (*setupDependentService) Name() string { return "svc" }
+
+func (s *setupDependentService) Setup(_ context.Context, env *Env) error {
+	s.ready = true
+	env.AddCloser(func() { s.closed.Store(true) })
+	return nil
+}
+
+func (s *setupDependentService) BuildRouter(srv *httpx.Server) error {
+	if !s.ready {
+		return errors.New("BuildRouter ran before Setup")
+	}
+	srv.Handle("GET", "/api/v1/items", func(context.Context, *http.Request) (any, error) { return nil, nil })
+	return nil
+}
+
+func TestWithRouteListRunsSetupAndClosesInfra(t *testing.T) {
+	prevLogger := slog.Default()
+	t.Cleanup(func() { slog.SetDefault(prevLogger) })
+
+	conf := writeConf(t, "http:\n  addr: \"127.0.0.1:0\"\nlog:\n  level: warn\nsvc:\n  ok: true\n")
+	svc := &setupDependentService{}
+	var buf bytes.Buffer
+	if err := Run(context.Background(), svc, WithConf(conf), WithoutConfigWatch(), WithRouteList(&buf)); err != nil {
+		t.Fatalf("Run(WithRouteList): %v", err)
+	}
+	if !svc.closed.Load() {
+		t.Fatal("OnClose was not run when WithRouteList exited")
+	}
+	out := buf.String()
+	if !strings.Contains(out, "/version") || !strings.Contains(out, "/api/v1/items") {
+		t.Fatalf("routes output = %q", out)
 	}
 }

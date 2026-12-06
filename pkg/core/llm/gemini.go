@@ -2,11 +2,12 @@ package llm
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+
+	"github.com/smallnest/matex/pkg/core/jsonx"
 )
 
 // geminiAdapter speaks the Gemini generateContent API. Streaming uses the
@@ -57,8 +58,8 @@ func (geminiAdapter) stream(ctx context.Context, s *sse, out chan<- Event) {
 					Parts []struct {
 						Text         string `json:"text"`
 						FunctionCall struct {
-							Name string          `json:"name"`
-							Args json.RawMessage `json:"args"`
+							Name string      `json:"name"`
+							Args jsonx.Value `json:"args"`
 						} `json:"functionCall"`
 					} `json:"parts"`
 				} `json:"content"`
@@ -70,7 +71,7 @@ func (geminiAdapter) stream(ctx context.Context, s *sse, out chan<- Event) {
 				TotalTokenCount      int `json:"totalTokenCount"`
 			} `json:"usageMetadata"`
 		}
-		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+		if err := jsonx.Unmarshal([]byte(data), &chunk); err != nil {
 			send(ctx, out, Event{Kind: EventError, Err: fmt.Errorf("llm: gemini chunk: %w", err)})
 			return
 		}

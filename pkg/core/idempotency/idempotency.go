@@ -31,6 +31,7 @@ import (
 
 	"github.com/smallnest/matex/pkg/core/errs"
 	"github.com/smallnest/matex/pkg/core/httpx"
+	"github.com/smallnest/matex/pkg/core/jsonx"
 	"github.com/smallnest/matex/pkg/core/obs"
 	"github.com/smallnest/matex/pkg/core/redis"
 )
@@ -83,11 +84,12 @@ func (c Config) covers(method string) bool {
 // must stay JSON-friendly.
 type Outcome struct {
 	// Failed marks a stored error (4xx class) rather than a success.
-	Failed bool            `json:"failed,omitempty"`
-	Kind   int             `json:"kind,omitempty"`
-	Code   int             `json:"code,omitempty"`
-	Msg    string          `json:"msg,omitempty"`
-	Data   json.RawMessage `json:"data,omitempty"`
+	Failed     bool        `json:"failed,omitzero"`
+	Kind       int         `json:"kind,omitzero"`
+	Code       int         `json:"code,omitzero"`
+	Msg        string      `json:"msg,omitzero"`
+	ErrDetails jsonx.Value `json:"err_details,omitzero"`
+	Data       jsonx.Value `json:"data,omitzero"`
 }
 
 // Store keeps track of keys claimed for processing and their outcomes.
@@ -166,17 +168,24 @@ func replay(ctx context.Context, store Store, key, header string) (any, error) {
 // value turns a stored outcome back into what the envelope expects.
 func (o Outcome) value() (any, error) {
 	if o.Failed {
-		return nil, errs.New(errs.Kind(o.Kind), o.Code, o.Msg)
+		e := errs.New(errs.Kind(o.Kind), o.Code, o.Msg)
+		if len(o.ErrDetails) > 0 {
+			var details any
+			if err := jsonx.Unmarshal(o.ErrDetails, &details); err == nil {
+				e = errs.WithDetails(e, details)
+			}
+		}
+		return nil, e
 	}
 	if len(o.Data) == 0 {
 		return nil, nil // the first request answered 204
 	}
-	var v any
 	// UseNumber keeps integers larger than 2^53 (uint64 ids and the like)
-	// intact; a plain Unmarshal would silently round them to the nearest
-	// float64 and reply with a corrupted value.
+	// intact; a plain decode would round them to the nearest float64 and
+	// reply with a corrupted value.
 	dec := json.NewDecoder(bytes.NewReader(o.Data))
 	dec.UseNumber()
+	var v any
 	if err := dec.Decode(&v); err != nil {
 		return nil, errs.Internal(CodeCorrupt, "stored idempotent result is corrupt")
 	}
@@ -192,9 +201,15 @@ func classify(data any, err error) *Outcome {
 		if status >= 500 {
 			return nil
 		}
-		return &Outcome{Failed: true, Kind: int(errs.KindOf(err)), Code: code, Msg: msg}
+		o := &Outcome{Failed: true, Kind: int(errs.KindOf(err)), Code: code, Msg: msg}
+		if details, ok := errs.DetailsOf(err); ok {
+			if b, mErr := jsonx.Marshal(details); mErr == nil {
+				o.ErrDetails = b
+			}
+		}
+		return o
 	}
-	b, mErr := json.Marshal(data)
+	b, mErr := jsonx.Marshal(data)
 	if mErr != nil {
 		// Unserializable success: replaying it is impossible, so do not
 		// pretend the key is protected.
@@ -318,7 +333,7 @@ func (r *Redis) Load(ctx context.Context, key string) (Outcome, bool, error) {
 		return Outcome{}, false, err
 	}
 	var rec record
-	if err := json.Unmarshal(b, &rec); err != nil {
+	if err := jsonx.Unmarshal(b, &rec); err != nil {
 		return Outcome{}, false, err
 	}
 	if !rec.Done || rec.Outcome == nil {
@@ -332,7 +347,7 @@ func (r *Redis) Finish(ctx context.Context, key string, outcome *Outcome, ttl ti
 	if outcome == nil {
 		return r.client.Del(ctx, key)
 	}
-	b, err := json.Marshal(record{Done: true, Outcome: outcome})
+	b, err := jsonx.Marshal(record{Done: true, Outcome: outcome})
 	if err != nil {
 		return err
 	}

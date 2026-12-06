@@ -2,8 +2,8 @@
 // blocks and a stack of cleanup functions, under signal-driven
 // graceful shutdown.
 //
-// Shutdown order: http drain (10s) → wait for blocks (10s) → closers in
-// reverse registration order. A block returning a non-cancel error
+// Shutdown order: http drain (10s) → wait for blocks (10s) → drain hooks
+// (10s each) → closers in reverse registration order. A block returning a non-cancel error
 // aborts the whole app (fail-fast: let the orchestrator restart us).
 package app
 
@@ -41,6 +41,7 @@ type App struct {
 	name    string
 	servers []server
 	blocks  []block
+	drains  []func(context.Context) error
 	closers []func()
 }
 
@@ -68,6 +69,13 @@ func (a *App) ServeHTTP(s *httpx.Server) {
 func (a *App) Block(name string, fn func(ctx context.Context) error) {
 	a.blocks = append(a.blocks, block{name: name, fn: fn})
 }
+
+// AddDrain registers a step that runs after the servers have stopped and
+// the blocks have returned, and before any closer: work started from a
+// request that outlives it — pkg/core/task background tasks, a buffer to
+// flush — gets its chance to finish while the infrastructure it needs is
+// still open. Each drain gets 10 seconds; an error is logged, not fatal.
+func (a *App) AddDrain(f func(context.Context) error) { a.drains = append(a.drains, f) }
 
 // AddCloser registers cleanup, executed in reverse order at shutdown.
 func (a *App) AddCloser(f func()) { a.closers = append(a.closers, f) }
@@ -128,6 +136,13 @@ func (a *App) shutdown(ctx context.Context, wg *sync.WaitGroup) {
 	case <-done:
 	case <-time.After(10 * time.Second):
 		obs.Error(logCtx, "shutdown timeout waiting for blocks", "name", a.name)
+	}
+	for _, drain := range a.drains {
+		dctx, cancel := context.WithTimeout(logCtx, 10*time.Second)
+		if err := drain(dctx); err != nil {
+			obs.Error(logCtx, "drain", "name", a.name, "err", err)
+		}
+		cancel()
 	}
 	for _, closer := range slices.Backward(a.closers) {
 		closer()

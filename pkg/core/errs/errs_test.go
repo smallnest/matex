@@ -70,3 +70,29 @@ func TestBareContextErrorsKeepTheirMeaning(t *testing.T) {
 		t.Fatalf("plain error status = %d, want 500", status)
 	}
 }
+
+func TestUnprocessable(t *testing.T) {
+	fields := map[string][]string{"a": {"x"}}
+	e := WithDetails(Unprocessable(42200, "bad"), fields)
+	status, code, msg := Status(e)
+	if status != 422 || code != 42200 || msg != "bad" {
+		t.Fatalf("Status = %d %d %q", status, code, msg)
+	}
+	got, ok := DetailsOf(e)
+	if !ok {
+		t.Fatal("DetailsOf returned false")
+	}
+	if m, ok := got.(map[string][]string); !ok || len(m["a"]) != 1 || m["a"][0] != "x" {
+		t.Fatalf("DetailsOf = %#v", got)
+	}
+	wrapped := fmt.Errorf("wrap: %w", e)
+	if _, ok := DetailsOf(wrapped); !ok {
+		t.Fatal("DetailsOf missed wrapped error details")
+	}
+	if _, ok := DetailsOf(errors.New("plain")); ok {
+		t.Fatal("DetailsOf returned true for plain error")
+	}
+	if WithDetails(nil, fields) != nil {
+		t.Fatal("WithDetails(nil, ...) did not return nil")
+	}
+}

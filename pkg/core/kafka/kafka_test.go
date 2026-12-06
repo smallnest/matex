@@ -2,13 +2,13 @@ package kafka_test
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"testing"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kfake"
 
+	"github.com/smallnest/matex/pkg/core/jsonx"
 	"github.com/smallnest/matex/pkg/core/kafka"
 )
 
@@ -267,7 +267,7 @@ func TestRunConsumerDLQPacksFailedMessages(t *testing.T) {
 			t.Fatalf("DLQ key = %q, want the source key", m.Key)
 		}
 		var rec kafka.DLQRecord
-		if err := json.Unmarshal(m.Value, &rec); err != nil {
+		if err := jsonx.Unmarshal(m.Value, &rec); err != nil {
 			t.Fatalf("DLQ value is not a DLQRecord: %v (%s)", err, m.Value)
 		}
 		if rec.SourceTopic != topic || string(rec.Value) != "bad" || rec.Error != "cannot parse" {

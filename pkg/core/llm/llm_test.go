@@ -3,7 +3,6 @@ package llm
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"github.com/smallnest/matex/pkg/core/errs"
+	"github.com/smallnest/matex/pkg/core/jsonx"
 	"github.com/smallnest/matex/pkg/core/retry"
 )
 
@@ -22,7 +22,7 @@ import (
 func decode(t *testing.T, body []byte) map[string]any {
 	t.Helper()
 	var m map[string]any
-	if err := json.Unmarshal(body, &m); err != nil {
+	if err := jsonx.Unmarshal(body, &m); err != nil {
 		t.Fatalf("decode wire body %s: %v", body, err)
 	}
 	return m

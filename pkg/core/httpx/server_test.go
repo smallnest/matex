@@ -2,13 +2,13 @@ package httpx
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
 	"github.com/smallnest/matex/pkg/core/errs"
+	"github.com/smallnest/matex/pkg/core/jsonx"
 )
 
 func newTestServer(t *testing.T, cfg Config) *Server {
@@ -38,7 +38,7 @@ func TestHandleSuccess(t *testing.T) {
 			Greeting string `json:"greeting"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+	if err := jsonx.Unmarshal(rec.Body.Bytes(), &env); err != nil {
 		t.Fatal(err)
 	}
 	if env.Code != 0 || env.Data.Greeting != "hi world" {
@@ -72,7 +72,7 @@ func TestHandleErrorMapping(t *testing.T) {
 		t.Fatalf("code: %d", rec.Code)
 	}
 	var env envelope
-	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+	if err := jsonx.Unmarshal(rec.Body.Bytes(), &env); err != nil {
 		t.Fatal(err)
 	}
 	if env.Code != 40401 || env.Data != nil {

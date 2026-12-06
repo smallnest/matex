@@ -50,6 +50,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -74,6 +75,7 @@ import (
 	"github.com/smallnest/matex/pkg/core/obs"
 	"github.com/smallnest/matex/pkg/core/redis"
 	"github.com/smallnest/matex/pkg/core/rpcx"
+	"github.com/smallnest/matex/pkg/core/task"
 )
 
 // Service is the deployment-unit contract.
@@ -281,9 +283,10 @@ func (e *Env) RPCXClientWith(servicePath string, d rpcxclient.ServiceDiscovery) 
 func (e *Env) setServiceSection(m map[string]any) { e.section.set(m) }
 
 type options struct {
-	confPath string
-	noWatch  bool
-	remote   ConfigSource
+	confPath  string
+	noWatch   bool
+	remote    ConfigSource
+	routeList io.Writer
 }
 
 // Option customizes Run.
@@ -301,6 +304,36 @@ func WithConf(path string) Option {
 
 // WithoutConfigWatch disables the config-file hot reload.
 func WithoutConfigWatch() Option { return func(o *options) { o.noWatch = true } }
+
+// WithRouteList makes Run list the service's routes — the same router
+// BuildRouter registers — and exit, without serving. Service binaries can
+// define a -routes flag (RouteListFlag) and pass WithRouteList(os.Stdout)
+// so `<binary> -routes` prints the active route table.
+func WithRouteList(w io.Writer) Option { return func(o *options) { o.routeList = w } }
+
+// RouteListFlag is the flag a service binary defines with flag.Bool and
+// passes as WithRouteList(os.Stdout) when set: `<service> -routes`.
+const RouteListFlag = "routes"
+
+// routeList is the writer of opts.RouteList (WithRouteList).
+func writeRoutes(svc Service, httpCfg httpx.Config, w io.Writer) error {
+	// Setup may need infrastructure, so Run has already opened what the
+	// config asked for and run Setup. A service whose Setup requires a DB
+	// needs the DB configured even to list routes; that is the price of
+	// listing the real router instead of a static guess.
+	if httpCfg.Addr == "" {
+		httpCfg.Addr = ":0"
+	}
+	srv := httpx.New(httpCfg)
+	srv.Handle("GET", "/version", versionHandler(svc.Name()))
+	if err := svc.BuildRouter(srv); err != nil {
+		return fmt.Errorf("verticle: build router %s: %w", svc.Name(), err)
+	}
+	if _, err := fmt.Fprintf(w, "%s routes\n\n", svc.Name()); err != nil {
+		return err
+	}
+	return srv.WriteRoutes(w)
+}
 
 // WithConfig merges a config center over the local file. Pass the value
 // returned by nacos.New; a nil source means "no config center".
@@ -463,9 +496,35 @@ func Run(ctx context.Context, svc Service, opts ...Option) error {
 		obs.Info(ctx, "auth initialized", "mode", authMode(fc.Auth))
 	}
 
+	closeInfra := func() {
+		for i := len(env.closers) - 1; i >= 0; i-- {
+			env.closers[i]()
+		}
+		if env.kafka != nil {
+			env.kafka.Close()
+		}
+		if env.redis != nil {
+			_ = env.redis.Close()
+		}
+		if env.db != nil {
+			_ = env.db.Close()
+		}
+		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = shutdownTrace(cctx)
+		if stopRemote != nil {
+			stopRemote()
+		}
+	}
+
 	// Step 4: service setup
 	if err := svc.Setup(ctx, env); err != nil {
+		closeInfra()
 		return fmt.Errorf("verticle: setup %s: %w", svc.Name(), err)
+	}
+	if o.routeList != nil {
+		defer closeInfra()
+		return writeRoutes(svc, fc.HTTP, o.routeList)
 	}
 
 	// Step 5/6: http server + routes
@@ -532,6 +591,13 @@ func Run(ctx context.Context, svc Service, opts ...Option) error {
 	for _, b := range env.blocks {
 		a.Block(b.name, b.fn)
 	}
+	// Work started from requests with task.Background (and async event
+	// listeners) finishes here, after the servers stopped and before any
+	// closer shuts the infrastructure it uses. Work that outlasts the
+	// drain is lost — Background is not durable, queues are.
+	a.AddDrain(func(ctx context.Context) error {
+		return task.MainDrainer.Wait(ctx)
+	})
 	// infrastructure closers first (outermost), then service closers:
 	// shutdown unwinds in reverse, so services close before infra.
 	if env.kafka != nil {

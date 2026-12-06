@@ -1,8 +1,9 @@
 package llm
 
 import (
-	"encoding/json"
 	"strings"
+
+	"github.com/smallnest/matex/pkg/core/jsonx"
 )
 
 // The conversions render a canonical Request as each protocol's wire body and
@@ -57,7 +58,7 @@ func (r Request) ToChat() ([]byte, error) {
 		out["stream"] = true
 		out["stream_options"] = map[string]any{"include_usage": true}
 	}
-	return json.Marshal(out)
+	return jsonx.Marshal(out)
 }
 
 func chatMessage(role, content, toolCallID string, calls []ToolCall) map[string]any {
@@ -109,7 +110,7 @@ func ParseChat(body []byte) (*Response, error) {
 			TotalTokens      int `json:"total_tokens"`
 		} `json:"usage"`
 	}
-	if err := json.Unmarshal(body, &raw); err != nil {
+	if err := jsonx.Unmarshal(body, &raw); err != nil {
 		return nil, err
 	}
 	out := &Response{ID: raw.ID, Model: raw.Model}
@@ -199,7 +200,7 @@ func (r Request) ToResponses() ([]byte, error) {
 	if r.Stream {
 		out["stream"] = true
 	}
-	return json.Marshal(out)
+	return jsonx.Marshal(out)
 }
 
 func responseMessage(role, textType, text string) map[string]any {
@@ -241,7 +242,7 @@ func ParseResponses(body []byte) (*Response, error) {
 			TotalTokens  int `json:"total_tokens"`
 		} `json:"usage"`
 	}
-	if err := json.Unmarshal(body, &raw); err != nil {
+	if err := jsonx.Unmarshal(body, &raw); err != nil {
 		return nil, err
 	}
 	out := &Response{ID: raw.ID, Model: raw.Model}
@@ -327,7 +328,7 @@ func (r Request) ToAnthropic() ([]byte, error) {
 	if r.Stream {
 		out["stream"] = true
 	}
-	return json.Marshal(out)
+	return jsonx.Marshal(out)
 }
 
 // anthropicMessages reshapes canonical messages into Anthropic's: user and
@@ -396,18 +397,18 @@ func ParseAnthropic(body []byte) (*Response, error) {
 		Model      string `json:"model"`
 		StopReason string `json:"stop_reason"`
 		Content    []struct {
-			Type  string          `json:"type"`
-			Text  string          `json:"text"`
-			ID    string          `json:"id"`
-			Name  string          `json:"name"`
-			Input json.RawMessage `json:"input"`
+			Type  string      `json:"type"`
+			Text  string      `json:"text"`
+			ID    string      `json:"id"`
+			Name  string      `json:"name"`
+			Input jsonx.Value `json:"input"`
 		} `json:"content"`
 		Usage struct {
 			InputTokens  int `json:"input_tokens"`
 			OutputTokens int `json:"output_tokens"`
 		} `json:"usage"`
 	}
-	if err := json.Unmarshal(body, &raw); err != nil {
+	if err := jsonx.Unmarshal(body, &raw); err != nil {
 		return nil, err
 	}
 	out := &Response{ID: raw.ID, Model: raw.Model, FinishReason: anthropicFinish(raw.StopReason)}
@@ -478,7 +479,7 @@ func (r Request) ToGemini() ([]byte, error) {
 	if len(gen) > 0 {
 		out["generationConfig"] = gen
 	}
-	return json.Marshal(out)
+	return jsonx.Marshal(out)
 }
 
 // geminiContents reshapes canonical messages into Gemini contents. Roles are
@@ -560,8 +561,8 @@ func ParseGemini(body []byte) (*Response, error) {
 				Parts []struct {
 					Text         string `json:"text"`
 					FunctionCall struct {
-						Name string          `json:"name"`
-						Args json.RawMessage `json:"args"`
+						Name string      `json:"name"`
+						Args jsonx.Value `json:"args"`
 					} `json:"functionCall"`
 				} `json:"parts"`
 			} `json:"content"`
@@ -575,7 +576,7 @@ func ParseGemini(body []byte) (*Response, error) {
 		ModelVersion string `json:"modelVersion"`
 		ResponseID   string `json:"responseId"`
 	}
-	if err := json.Unmarshal(body, &raw); err != nil {
+	if err := jsonx.Unmarshal(body, &raw); err != nil {
 		return nil, err
 	}
 	out := &Response{ID: raw.ResponseID, Model: raw.ModelVersion}

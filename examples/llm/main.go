@@ -11,15 +11,14 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"time"
 
+	"github.com/smallnest/matex/pkg/core/jsonx"
 	"github.com/smallnest/matex/pkg/core/llm"
 )
 
@@ -177,7 +176,7 @@ func newFakeChatServer() *httptest.Server {
 		var body struct {
 			Stream bool `json:"stream"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&body)
+		_ = jsonx.Decode(r.Body, &body)
 		if body.Stream {
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = fmt.Fprint(w, "data: "+`{"choices":[{"delta":{"content":"北京今天"}}]}`+"\n\n")
@@ -202,9 +201,11 @@ func printWire(name string, f func() ([]byte, error)) {
 }
 
 func indent(b []byte) string {
-	var out bytes.Buffer
-	_ = json.Indent(&out, b, "", "  ")
-	return out.String()
+	out, err := jsonx.AppendIndent(nil, b, "", "  ")
+	if err != nil {
+		return string(b)
+	}
+	return string(out)
 }
 
 func fatalf(format string, a ...any) {

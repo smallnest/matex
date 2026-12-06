@@ -2,10 +2,11 @@ package llm
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+
+	"github.com/smallnest/matex/pkg/core/jsonx"
 )
 
 // responsesAdapter speaks the OpenAI Responses API.
@@ -73,7 +74,7 @@ func (responsesAdapter) stream(ctx context.Context, s *sse, out chan<- Event) {
 				Message string `json:"message"`
 			} `json:"error"`
 		}
-		if err := json.Unmarshal([]byte(data), &ev); err != nil {
+		if err := jsonx.Unmarshal([]byte(data), &ev); err != nil {
 			send(ctx, out, Event{Kind: EventError, Err: fmt.Errorf("llm: responses event: %w", err)})
 			return
 		}

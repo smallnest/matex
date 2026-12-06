@@ -3,12 +3,13 @@
 package memcache
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
 
 	gomc "github.com/bradfitz/gomemcache/memcache"
+
+	"github.com/smallnest/matex/pkg/core/jsonx"
 )
 
 // ErrMiss re-exports the cache-miss sentinel.
@@ -41,7 +42,7 @@ func Open(cfg Config) *Client {
 
 // SetJSON marshals v and stores it with a TTL (seconds granularity).
 func (c *Client) SetJSON(key string, v any, ttl time.Duration) error {
-	b, err := json.Marshal(v)
+	b, err := jsonx.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("memcache: marshal %s: %w", key, err)
 	}
@@ -60,7 +61,7 @@ func GetJSON[T any](c *Client, key string) (v T, ok bool, err error) {
 	if err != nil {
 		return v, false, fmt.Errorf("memcache: get %s: %w", key, err)
 	}
-	if err := json.Unmarshal(item.Value, &v); err != nil {
+	if err := jsonx.Unmarshal(item.Value, &v); err != nil {
 		return v, false, fmt.Errorf("memcache: unmarshal %s: %w", key, err)
 	}
 	return v, true, nil

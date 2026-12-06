@@ -3,12 +3,12 @@ package audit
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"log/slog"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/smallnest/matex/pkg/core/jsonx"
 	"github.com/smallnest/matex/pkg/core/obs"
 )
 
@@ -29,7 +29,7 @@ func TestDefaultSinkLogsEveryField(t *testing.T) {
 	Record(ctx, Event{Actor: "user-7", Action: "order.refund", Resource: "order/42", Result: Success})
 
 	var line map[string]any
-	if err := json.Unmarshal(buf.Bytes(), &line); err != nil {
+	if err := jsonx.Unmarshal(buf.Bytes(), &line); err != nil {
 		t.Fatalf("audit line is not JSON: %v (%s)", err, buf.String())
 	}
 	want := map[string]string{

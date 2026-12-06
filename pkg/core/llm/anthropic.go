@@ -2,10 +2,11 @@ package llm
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+
+	"github.com/smallnest/matex/pkg/core/jsonx"
 )
 
 // anthropicAdapter speaks the Anthropic Messages API.
@@ -60,10 +61,10 @@ func (anthropicAdapter) stream(ctx context.Context, s *sse, out chan<- Event) {
 				} `json:"usage"`
 			} `json:"message"`
 			ContentBlock struct {
-				Type  string          `json:"type"`
-				ID    string          `json:"id"`
-				Name  string          `json:"name"`
-				Input json.RawMessage `json:"input"`
+				Type  string      `json:"type"`
+				ID    string      `json:"id"`
+				Name  string      `json:"name"`
+				Input jsonx.Value `json:"input"`
 			} `json:"content_block"`
 			Delta struct {
 				Type        string `json:"type"`
@@ -78,7 +79,7 @@ func (anthropicAdapter) stream(ctx context.Context, s *sse, out chan<- Event) {
 				Message string `json:"message"`
 			} `json:"error"`
 		}
-		if err := json.Unmarshal([]byte(data), &ev); err != nil {
+		if err := jsonx.Unmarshal([]byte(data), &ev); err != nil {
 			send(ctx, out, Event{Kind: EventError, Err: fmt.Errorf("llm: anthropic event: %w", err)})
 			return
 		}

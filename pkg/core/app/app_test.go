@@ -176,6 +176,41 @@ func TestShutdownWaitsForSlowBlockUpToTimeout(t *testing.T) {
 	}
 }
 
+func TestDrainOrderAndErrors(t *testing.T) {
+	rec := &recorder{}
+	a := New("drain")
+
+	a.Serve("srv", ":0", func() error { return nil }, func(context.Context) error {
+		rec.add("server.shutdown")
+		return nil
+	})
+	a.AddDrain(func(context.Context) error {
+		rec.add("drain.1")
+		return errors.New("drain failed")
+	})
+	a.AddDrain(func(context.Context) error {
+		rec.add("drain.2")
+		return nil
+	})
+	a.AddCloser(func() { rec.add("closer") })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(10*time.Millisecond, cancel)
+	if err := a.Run(ctx); err != nil {
+		t.Fatalf("Run = %v, want nil (drain errors are logged, not fatal)", err)
+	}
+	want := []string{"server.shutdown", "drain.1", "drain.2", "closer"}
+	got := rec.get()
+	if len(got) != len(want) {
+		t.Fatalf("order = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("order = %v, want %v", got, want)
+		}
+	}
+}
+
 func contains(s, sub string) bool {
 	for i := 0; i+len(sub) <= len(s); i++ {
 		if s[i:i+len(sub)] == sub {

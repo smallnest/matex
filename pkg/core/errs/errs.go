@@ -27,6 +27,9 @@ const (
 	KindInternal                        // 500
 	KindUnavailable                     // 503
 	KindTimeout                         // 504
+	// KindUnprocessable is 422: the request was understood but its content
+	// failed validation. It is last so the values above never shift.
+	KindUnprocessable // 422
 )
 
 // HTTPStatus maps the kind to its HTTP status code.
@@ -50,6 +53,8 @@ func (k Kind) HTTPStatus() int {
 		return 503
 	case KindTimeout:
 		return 504
+	case KindUnprocessable:
+		return 422
 	}
 	return 500
 }
@@ -60,6 +65,10 @@ type Error struct {
 	Code  int
 	Msg   string
 	Cause error
+	// Details is optional structured context for the client — the fields
+	// that failed validation, for instance. The HTTP layer renders it as
+	// the envelope's "data"; nil leaves "data" null.
+	Details any
 }
 
 func (e *Error) Error() string {
@@ -84,6 +93,25 @@ func Newf(kind Kind, code int, format string, a ...any) *Error {
 // Wrap creates an Error wrapping cause.
 func Wrap(kind Kind, code int, cause error, msg string) *Error {
 	return &Error{Kind: kind, Code: code, Msg: msg, Cause: cause}
+}
+
+// WithDetails attaches structured details to e and returns it. Details
+// are shown to the client, so they must not carry anything the message
+// would not.
+func WithDetails(e *Error, details any) *Error {
+	if e == nil {
+		return nil
+	}
+	e.Details = details
+	return e
+}
+
+// DetailsOf returns the details attached to err, if any.
+func DetailsOf(err error) (any, bool) {
+	if e, ok := errors.AsType[*Error](err); ok && e.Details != nil {
+		return e.Details, true
+	}
+	return nil, false
 }
 
 // Status extracts (httpStatus, code, msg) from err. Non-matex errors are
@@ -162,4 +190,9 @@ func Unavailable(code int, format string, a ...any) *Error {
 
 func Timeout(code int, format string, a ...any) *Error {
 	return Newf(KindTimeout, code, format, a...)
+}
+
+// Unprocessable is 422: the content was well-formed but failed validation.
+func Unprocessable(code int, format string, a ...any) *Error {
+	return Newf(KindUnprocessable, code, format, a...)
 }

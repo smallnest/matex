@@ -8,9 +8,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/smallnest/matex/pkg/core/memcache"
-
 	"github.com/smallnest/matex/pkg/core/dbtest"
+	"github.com/smallnest/matex/pkg/core/memcache"
 	"github.com/smallnest/matex/pkg/core/redistest"
 )
 

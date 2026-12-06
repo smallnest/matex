@@ -22,6 +22,9 @@
 // Handlers never parse the Authorization header themselves, and nothing
 // in this package touches the ResponseWriter — that is the whole point of
 // building on the envelope middleware slot.
+//
+// Authentication answers who is calling. Authorization answers what they
+// may do, through a Policy: see policy.go.
 package auth
 
 import (

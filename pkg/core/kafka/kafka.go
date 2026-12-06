@@ -5,13 +5,13 @@ package kafka
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"runtime/debug"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
 
+	"github.com/smallnest/matex/pkg/core/jsonx"
 	"github.com/smallnest/matex/pkg/core/obs"
 )
 
@@ -72,7 +72,7 @@ func (p *Producer) Send(ctx context.Context, topic string, key, value []byte) {
 
 // SendJSON marshals v and sends it synchronously.
 func (p *Producer) SendJSON(ctx context.Context, topic string, key string, v any) error {
-	b, err := json.Marshal(v)
+	b, err := jsonx.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("kafka: marshal %s: %w", topic, err)
 	}
@@ -162,7 +162,7 @@ func deadLetterMessage(ctx context.Context, dlq *Producer, topic string, m *Mess
 		Value:           m.Value,
 		Error:           cause.Error(),
 	}
-	b, err := json.Marshal(rec)
+	b, err := jsonx.Marshal(rec)
 	if err != nil {
 		obs.Error(ctx, "kafka: marshal dead letter", "topic", m.Topic, "offset", m.Offset, "err", err)
 		return

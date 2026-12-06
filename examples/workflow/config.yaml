@@ -1,0 +1,15 @@
+# examples/workflow 的配置。
+
+http:
+  addr: ":8088"
+  timeout: 10s
+
+log:
+  level: info
+
+db:
+  driver: sqlite
+  dsn: "file:workflow-example?mode=memory&cache=shared"
+
+workflowdemo:
+  poll_interval: 200ms

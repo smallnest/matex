@@ -7,7 +7,6 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/base64"
-	"encoding/json"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
@@ -20,6 +19,7 @@ import (
 
 	"github.com/smallnest/matex/pkg/core/errs"
 	"github.com/smallnest/matex/pkg/core/httpx"
+	"github.com/smallnest/matex/pkg/core/jsonx"
 )
 
 const testSecret = "s3cr3t-that-is-long-enough-for-hs256"
@@ -88,7 +88,7 @@ func jwksDoc(t *testing.T, pub *rsa.PublicKey, kid string) string {
 		"n":   base64.RawURLEncoding.EncodeToString(pub.N.Bytes()),
 		"e":   base64.RawURLEncoding.EncodeToString(big.NewInt(int64(pub.E)).Bytes()),
 	}}}
-	b, err := json.Marshal(doc)
+	b, err := jsonx.Marshal(doc)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +104,7 @@ func ecJWKS(t *testing.T, kid string, pub *ecdsa.PublicKey) string {
 		t.Fatal(err)
 	}
 	enc := base64.RawURLEncoding
-	b, err := json.Marshal(map[string]any{"keys": []map[string]string{{
+	b, err := jsonx.Marshal(map[string]any{"keys": []map[string]string{{
 		"kty": "EC",
 		"kid": kid,
 		"crv": "P-256",
@@ -124,7 +124,7 @@ func offCurveJWKS(kid string) string { return offCurveJWKSWithCurve(kid, "P-256"
 
 func offCurveJWKSWithCurve(kid, crv string) string {
 	enc := base64.RawURLEncoding
-	b, _ := json.Marshal(map[string]any{"keys": []map[string]string{{
+	b, _ := jsonx.Marshal(map[string]any{"keys": []map[string]string{{
 		"kty": "EC", "kid": kid, "crv": crv, "alg": "ES256",
 		"x": enc.EncodeToString(big.NewInt(1).FillBytes(make([]byte, 32))),
 		"y": enc.EncodeToString(big.NewInt(1).FillBytes(make([]byte, 32))),

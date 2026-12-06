@@ -69,3 +69,12 @@ make migrate DSN=postgres://...            # 默认 postgres；-driver 可切 sq
 不 import 驱动库，depguard 的 `examples-no-drivers` 强制；唯一豁免是 kafka 示例测试用的
 `franz-go/pkg/kfake`）。示例要能**离线跑 + 带测试**（SQLite / miniredis / kfake / 进程内
 gRPC·rpcx），所以 `make ci` 就能验证它们。改完务必 `make ci` 通过再交付。
+
+## 排障原则
+
+- **不要轻易怀疑编译器或工具链 Bug**：测试失败或行为反直觉时，先假设代码、SQL、JSON 编解码、反射或测试本身有错。只有用干净的最小复现代码（几十行独立可运行用例）排除所有业务和运行时因素后，才能怀疑工具链；禁止用 `//go:noinline` 或文档注释掩盖未查明的逻辑 Bug。
+- **从第一条明确报错深挖到底**：优先跟踪最早出现的具体错误（如 SQL 约束失败、JSON 解码报错、切片越界 panic），不要叠加猜测性补丁，以免掩盖或错位原始症状。
+- **本仓库常见误判诱因**：
+  - `workflow` / `queue` 等持久化执行体每次推进都会从 JSON 重建实例，不能依赖结构体里的非序列化字段（如 `*atomic.Int64`、未导出字段或内存指针）跨次共享状态。
+  - Go 1.27 默认开启 `encoding/json/v2`（`jsonx`），对 `time.Duration`、大小写匹配与空接口解码更严格，排查序列化问题时先核对实际生效的编解码器与选项。
+  - 泛型类型用 `reflect.Type.Name()` 做字符串比对时会因实例化参数不同而失配（例如 `Sometimes[any]` 与 `Sometimes[string]`），应改用接口或方法特征判断。

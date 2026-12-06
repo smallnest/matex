@@ -11,7 +11,8 @@
 //
 //   - generic scan helpers QueryAll[T]/QueryOne[T]/QueryScalar[T] (db tags)
 //
-//   - WithTx for transaction scoping with automatic rollback
+//   - WithTx for transaction scoping with automatic rollback, and
+//     AfterCommit for effects that must wait for that commit
 //
 //   - slow query logging and error wrapping into errs kinds
 //
@@ -208,18 +209,33 @@ func (d *DB) QueryScalar[T any](ctx context.Context, query string, args ...any) 
 }
 
 // WithTx runs fn inside a transaction: commit on a nil error, rollback
-// otherwise (including on panic).
+// otherwise (including on panic). Effects registered with AfterCommit inside
+// fn run after the outermost commit.
+//
+// A pool with few connections must nest with (*Tx).WithTx rather than call
+// DB.WithTx again: a second DB.WithTx takes another connection, and a pool
+// of one (SQLite defaults to one writer) then waits on itself.
 func (d *DB) WithTx(ctx context.Context, fn func(ctx context.Context, tx *Tx) error) error {
-	return withTx(ctx, d.sql, d.driver, d.slow, fn)
+	return withTx(ctx, poolOpener{db: d.sql}, false, d.driver, d.slow, fn)
 }
 
 // Tx is the transaction handle passed to DB.WithTx. It offers the same
 // helpers as DB under the Querier interface, so a DAO written against
 // db.Querier works here without a second code path.
 type Tx struct {
-	tx     *sql.Tx
+	// tx is a pooled transaction or a savepoint inside one; see
+	// WithTx, which nests on Tx to stay on the same connection.
+	tx     sqlTx
 	driver Driver
 	slow   time.Duration
+}
+
+// WithTx nests a transaction on the same connection: PostgreSQL, MySQL and
+// SQLite use a savepoint, so a failure inside fn rolls back only fn's writes
+// and lets the outer transaction continue. Hooks registered in fn join the
+// outer transaction's after-commit list.
+func (t *Tx) WithTx(ctx context.Context, fn func(ctx context.Context, tx *Tx) error) error {
+	return withTx(ctx, t.tx, true, t.driver, t.slow, fn)
 }
 
 // Exec runs a statement inside the transaction.
@@ -379,28 +395,6 @@ func queryScalar[T any](ctx context.Context, ex executor, driver Driver, slow ti
 		return zero, wrapErr(err)
 	}
 	return v, nil
-}
-
-func withTx(ctx context.Context, sqlDB *sql.DB, driver Driver, slow time.Duration, fn func(ctx context.Context, tx *Tx) error) error {
-	raw, err := sqlDB.BeginTx(ctx, nil)
-	if err != nil {
-		return wrapErr(err)
-	}
-	tx := &Tx{tx: raw, driver: driver, slow: slow}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = raw.Rollback()
-		}
-	}()
-	if err := fn(ctx, tx); err != nil {
-		return err
-	}
-	if err := raw.Commit(); err != nil {
-		return wrapErr(err)
-	}
-	committed = true
-	return nil
 }
 
 func logSlow(ctx context.Context, op string, start time.Time, slow time.Duration, query string, err error) {

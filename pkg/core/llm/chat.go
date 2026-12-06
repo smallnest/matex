@@ -2,10 +2,11 @@ package llm
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+
+	"github.com/smallnest/matex/pkg/core/jsonx"
 )
 
 // chatAdapter speaks the OpenAI Chat Completions API.
@@ -70,7 +71,7 @@ func (chatAdapter) stream(ctx context.Context, s *sse, out chan<- Event) {
 				TotalTokens      int `json:"total_tokens"`
 			} `json:"usage"`
 		}
-		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
+		if err := jsonx.Unmarshal([]byte(data), &chunk); err != nil {
 			send(ctx, out, Event{Kind: EventError, Err: fmt.Errorf("llm: chat chunk: %w", err)})
 			return
 		}

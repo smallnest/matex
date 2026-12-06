@@ -27,7 +27,6 @@ package llm
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -35,6 +34,7 @@ import (
 	"time"
 
 	"github.com/smallnest/matex/pkg/core/errs"
+	"github.com/smallnest/matex/pkg/core/jsonx"
 	"github.com/smallnest/matex/pkg/core/retry"
 )
 
@@ -517,29 +517,29 @@ func send(ctx context.Context, out chan<- Event, ev Event) bool {
 
 // compactJSON renders raw as a compact JSON string, "{}" when it is empty or
 // invalid — the shape Anthropic and Gemini want for a tool call's arguments.
-func compactJSON(raw json.RawMessage) string {
-	if len(raw) == 0 || !json.Valid(raw) {
+func compactJSON(raw jsonx.Value) string {
+	if len(raw) == 0 || !jsonx.Valid(raw) {
 		return "{}"
 	}
-	var b bytes.Buffer
-	if err := json.Compact(&b, raw); err != nil {
+	v, err := jsonx.Compact(raw)
+	if err != nil {
 		return "{}"
 	}
-	return b.String()
+	return string(v)
 }
 
-// rawObject turns a JSON-object string into a json.RawMessage: as-is when it is
+// rawObject turns a JSON-object string into a jsonx.Value: as-is when it is
 // valid JSON, wrapped as {"input": <raw>} when not, so no argument text is lost.
-func rawObject(s string) json.RawMessage {
+func rawObject(s string) jsonx.Value {
 	s = strings.TrimSpace(s)
 	if s == "" {
-		return json.RawMessage("{}")
+		return jsonx.Value("{}")
 	}
-	raw := json.RawMessage(s)
-	if json.Valid(raw) {
+	raw := jsonx.Value(s)
+	if jsonx.Valid(raw) {
 		return raw
 	}
-	b, _ := json.Marshal(map[string]string{"input": s})
+	b, _ := jsonx.Marshal(map[string]string{"input": s})
 	return b
 }
 

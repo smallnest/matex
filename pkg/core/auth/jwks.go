@@ -6,7 +6,6 @@ import (
 	"crypto/elliptic"
 	"crypto/rsa"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,6 +13,8 @@ import (
 	"net/http"
 	"sync"
 	"time"
+
+	"github.com/smallnest/matex/pkg/core/jsonx"
 )
 
 // errKeySource marks a failure to *reach* the key source (network, HTTP
@@ -123,7 +124,7 @@ func (s *keySet) fetch(ctx context.Context) (map[string]any, error) {
 	var doc struct {
 		Keys []jwk `json:"keys"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, maxJWKSBytes)).Decode(&doc); err != nil {
+	if err := jsonx.Decode(io.LimitReader(resp.Body, maxJWKSBytes), &doc); err != nil {
 		return nil, fmt.Errorf("%w: decode jwks: %v", errKeySource, err)
 	}
 	if len(doc.Keys) == 0 {

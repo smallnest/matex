@@ -1,0 +1,11 @@
+# examples/event 的配置。
+
+http:
+  addr: ":8089"
+  timeout: 10s
+
+log:
+  level: info
+
+eventdemo:
+  receipt_delay: 50ms   # the receipt listener takes this long

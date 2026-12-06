@@ -14,6 +14,7 @@ import (
 
 	"github.com/smallnest/matex/pkg/core/errs"
 	"github.com/smallnest/matex/pkg/core/httpx"
+	"github.com/smallnest/matex/pkg/core/jsonx"
 	"github.com/smallnest/matex/pkg/core/redistest"
 )
 
@@ -59,7 +60,7 @@ func lastData(t *testing.T, rec *httptest.ResponseRecorder) map[string]any {
 	var env struct {
 		Data map[string]any `json:"data"`
 	}
-	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+	if err := jsonx.Unmarshal(rec.Body.Bytes(), &env); err != nil {
 		t.Fatalf("decode %s: %v", rec.Body.String(), err)
 	}
 	return env.Data
@@ -316,7 +317,7 @@ func TestMemoryFinishAndRelease(t *testing.T) {
 		t.Fatal("a pending key must not report an outcome")
 	}
 
-	outcome := &Outcome{Data: json.RawMessage(`{"id":"1"}`)}
+	outcome := &Outcome{Data: jsonx.Value(`{"id":"1"}`)}
 	if err := store.Finish(ctx, "k", outcome, ttl); err != nil {
 		t.Fatal(err)
 	}
@@ -364,17 +365,17 @@ func TestOutcomeValue(t *testing.T) {
 	if v, err := (Outcome{}).value(); err != nil || v != nil {
 		t.Fatalf("empty outcome should replay as 204: v=%v err=%v", v, err)
 	}
-	if _, err := (Outcome{Data: json.RawMessage("{")}).value(); err == nil {
+	if _, err := (Outcome{Data: jsonx.Value("{")}).value(); err == nil {
 		t.Fatal("corrupt data must surface as an error")
 	}
-	if v, err := (Outcome{Data: json.RawMessage(`[1,2]`)}).value(); err != nil {
+	if v, err := (Outcome{Data: jsonx.Value(`[1,2]`)}).value(); err != nil {
 		t.Fatalf("array data: %v", err)
 	} else {
 		arr, ok := v.([]any)
 		if !ok || len(arr) != 2 {
 			t.Fatalf("v = %#v, want []any of two json.Numbers", v)
 		}
-		if num, ok := arr[0].(json.Number); !ok || num.String() != "1" {
+		if num, ok := arr[0].(json.Number); !ok || string(num) != "1" {
 			t.Fatalf("arr[0] = %#v, want json.Number(1)", arr[0])
 		}
 	}
@@ -383,7 +384,7 @@ func TestOutcomeValue(t *testing.T) {
 // TestOutcomeValuePreservesBigIntegers pins the uint64-id fix: ids beyond
 // 2^53 must survive a replay as exact digits, not as a rounded float64.
 func TestOutcomeValuePreservesBigIntegers(t *testing.T) {
-	v, err := (Outcome{Data: json.RawMessage(`{"id":9007199254740993}`)}).value()
+	v, err := (Outcome{Data: jsonx.Value(`{"id":9007199254740993}`)}).value()
 	if err != nil {
 		t.Fatalf("value: %v", err)
 	}
@@ -395,8 +396,8 @@ func TestOutcomeValuePreservesBigIntegers(t *testing.T) {
 	if !ok {
 		t.Fatalf("id = %#v, want json.Number", m["id"])
 	}
-	if num.String() != "9007199254740993" {
-		t.Fatalf("id = %s, want the exact digits 9007199254740993", num.String())
+	if string(num) != "9007199254740993" {
+		t.Fatalf("id = %s, want the exact digits 9007199254740993", string(num))
 	}
 }
 
@@ -434,7 +435,7 @@ func TestRedisStore(t *testing.T) {
 		t.Fatalf("pending load: found=%v err=%v", found, err)
 	}
 
-	outcome := &Outcome{Data: json.RawMessage(`{"id":"1"}`)}
+	outcome := &Outcome{Data: jsonx.Value(`{"id":"1"}`)}
 	if err := store.Finish(ctx, "idem:k", outcome, ttl); err != nil {
 		t.Fatal(err)
 	}
@@ -491,5 +492,35 @@ func TestConfigDefaults(t *testing.T) {
 	}
 	if cfg.covers(http.MethodGet) {
 		t.Error("GET should not be deduplicated by default")
+	}
+}
+
+func TestRedisReplayPreservesEmptyCollectionsAndErrorDetails(t *testing.T) {
+	rc := redistest.Start(t)
+
+	// 1. Empty slice / empty object must replay as 200 [], not 204.
+	hEmpty := newHarness(t, NewRedis(rc), Config{Prefix: "empty:"}, func(context.Context, *http.Request) (any, error) {
+		return []string{}, nil
+	})
+	first := hEmpty.do(http.MethodPost, "k-empty")
+	second := hEmpty.do(http.MethodPost, "k-empty")
+	if first.Code != http.StatusOK || second.Code != http.StatusOK {
+		t.Fatalf("codes = (%d, %d), want (200, 200); body2=%s", first.Code, second.Code, second.Body.String())
+	}
+	if strings.TrimSpace(second.Body.String()) != `{"code":0,"msg":"ok","data":[]}` {
+		t.Fatalf("replayed body = %s", second.Body.String())
+	}
+
+	// 2. 422 error with Details must keep Details across Redis replay.
+	hErr := newHarness(t, NewRedis(rc), Config{Prefix: "err:"}, func(context.Context, *http.Request) (any, error) {
+		return nil, errs.WithDetails(errs.Unprocessable(42200, "bad input"), map[string][]string{"name": {"required"}})
+	})
+	e1 := hErr.do(http.MethodPost, "k-err")
+	e2 := hErr.do(http.MethodPost, "k-err")
+	if e1.Code != http.StatusUnprocessableEntity || e2.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("codes = (%d, %d), want (422, 422)", e1.Code, e2.Code)
+	}
+	if !strings.Contains(e2.Body.String(), `"name":["required"]`) {
+		t.Fatalf("replayed 422 lost Details: %s", e2.Body.String())
 	}
 }
