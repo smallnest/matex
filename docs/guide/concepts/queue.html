@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>任务队列 — matex</title>
+		<meta
+			name="description"
+			content="pkg/core/queue：基于 pkg/core/db 的持久化作业队列，64 行分块批量入队、单 SQL 原子抢占、退避重试、failed_jobs 与批次协调。"
+		/>
+		<link rel="stylesheet" href="../../assets/site.css" />
+	</head>
+	<body data-page="guide/concepts/queue">
+		<a class="skip-link" href="#main">跳到正文</a>
+		<main id="main" class="content prose">
+			<h1>任务队列</h1>
+			<p class="lede">
+				<code>pkg/core/queue</code> 直接跑在你的业务数据库（Postgres / MySQL / SQLite）上：不需要额外引 Redis 队列或 Broker，就能获得多进程无重复抢占、退避重试、死信重放、批次回调与同一事务随业务提交原子入队。
+			</p>
+
+			<h2>注册与声明作业</h2>
+			<pre><code class="language-go">// 1. 定义作业值：实现 Handle 与 JobName（jsonx.Duration 自动支持 time.Duration 字段）
+type Report struct {
+    OrderID int64         `json:"order_id"`
+    Backoff time.Duration `json:"backoff,omitempty"`
+}
+
+func (Report) JobName() string { return "Report" }
+
+func (j Report) JobOptions() queue.Options {
+    return queue.Options{Tries: 3, Backoff: []time.Duration{j.Backoff}, Timeout: 10 * time.Second}
+}
+
+func (j Report) Handle(ctx context.Context) error { /* ... */ return nil }
+
+// 2. 启动时注册（可并发读的无锁 fast-path 注册表）
+queue.Register[Report]("Report")</code></pre>
+			<p>
+				需要落库建表时调用 <code>q.CreateTables(ctx)</code>（或把三张表 <code>jobs</code> / <code>failed_jobs</code> / <code>job_batches</code> DDL 写进 <code>migrations/*.sql</code>）。若作业类型实现了 <code>queue.Failer</code>，重试耗尽进入 <code>failed_jobs</code> 时还会触发其 <code>Failed(ctx, cause)</code> 钩子。
+			</p>
+
+			<h2>入队与多 SQL 优化</h2>
+			<ul>
+				<li><b>单条与批量</b>：<code>q.Dispatch(ctx, job, opts...)</code> 与 <code>q.DispatchMany(ctx, jobs, opts...)</code>（内部每 64 行分块拼接一条多行 <code>INSERT</code> 写入）；支持 <code>OnQueue</code>、<code>Delay</code>、<code>After</code>、<code>OnTries</code>、<code>OnBackoff</code>、<code>OnTimeout</code>、<code>OnMaxExceptions</code>、<code>InBatch</code>。</li>
+				<li><b>事务同步入队</b>：若 <code>ctx</code> 处于 <code>db.WithTx</code> 内，<code>Dispatch</code> 自动经 <code>db.AfterCommit</code> 延迟入队——业务事务回滚时，队列里绝不会多出幽灵任务。</li>
+			</ul>
+
+			<h2>Worker 抢占与停机边界</h2>
+			<pre><code class="language-go">env.Block("worker", func(ctx context.Context) error {
+    return q.Work(ctx, queue.WorkerOptions{
+        Queues:      []string{"high", queue.DefaultQueue},
+        Concurrency: 4,
+        Sleep:       200 * time.Millisecond,
+    })
+})</code></pre>
+			<figure class="mermaid-figure">
+				<pre class="mermaid">
+stateDiagram-v2
+    [*] --> pending: Dispatch（按 available_at 排序）
+    pending --> reserved: claimFrom 原子抢占&lt;br/&gt;attempts++ 并设 expires_at
+    reserved --> pending: Handle 失败且未超限（设退避）&lt;br/&gt;或 worker 优雅停机（回退 attempts）
+    reserved --> [*]: Handle 成功（DELETE）&lt;br/&gt;若属 Batch 则提交后触发钩子
+    reserved --> failed_jobs: 超过 Tries / MaxExceptions&lt;br/&gt;或发生 *PanicError
+    failed_jobs --> pending: RetryFailed（重置并恢复 Batch 计数）
+				</pre>
+				<figcaption>
+					Postgres 与 SQLite 上 <code>claimFrom</code> 仅用 1 条 <code>UPDATE ... RETURNING</code> 同时完成挑行、自增 attempts 与写入租约；停机释放退回 <code>attempts</code> 不损耗作业配额。
+				</figcaption>
+			</figure>
+			<ul>
+				<li><b>租约偷取防重复结算</b>：完成或失败落库都带 <code>AND status = 'reserved' AND attempts = ?</code> 栅栏；即使前一个 worker 卡死、租约过期被别人接手后它又醒来，也不会删掉新尝试的行或二次结算批次。</li>
+				<li><b>死信管理</b>：<code>failed_jobs</code> 使用 <code>VARCHAR(32)</code> UUIDv7 字符串主键；提供 <code>Failed(ctx, limit)</code>、<code>RetryFailed(ctx, id)</code>（恢复任务且回滚批次 <code>pending</code> / <code>failed</code> 计数）、<code>ForgetFailed(ctx, id)</code>、<code>PruneFailed(ctx, olderThan)</code>。</li>
+			</ul>
+
+			<h2>批次协调（Batch）</h2>
+			<pre><code class="language-go">b, err := q.Batch(ctx, []queue.Job{Report{OrderID: 1}, Report{OrderID: 2}})
+b.OnSuccess(func(ctx context.Context, finished *queue.Batch) error { /* 全部成功 */ return nil })
+b.OnFailure(func(ctx context.Context, finished *queue.Batch) error { /* 存在失败 */ return nil })
+b.OnFinally(func(ctx context.Context, finished *queue.Batch) error { /* 最终必达 */ return nil })
+err = b.Dispatch(ctx, q)</code></pre>
+			<p>
+				批次结算采用单条 <code>UPDATE job_batches SET finished_at = CASE WHEN pending = 1 ...</code>，仅当 <code>pending == 0</code> 确定胜出后在事务外取钩子并执行回调，避免占用数据库连接池锁（在 SQLite 单连接模式下也能安全在回调里 <code>FindBatch</code> 而不死锁）。
+			</p>
+
+			<h2>相关示例</h2>
+			<ul>
+				<li><a href="../../examples/queue.html">examples/queue</a>：订单报表任务入队、失败退避重试与 <code>failed_jobs</code> 演练。</li>
+				<li><a href="workflow.html">持久化工作流</a>：当任务不再是单步执行，而是跨多步、含休眠与人工审批的流程时使用。</li>
+			</ul>
+		</main>
+		<script src="../../assets/mermaid.min.js" defer></script>
+		<script src="../../assets/search-index.js" defer></script>
+		<script src="../../assets/site.js" defer></script>
+	</body>
+</html>

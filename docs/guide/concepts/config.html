@@ -114,7 +114,7 @@ db:                        # 可选：不写这段就没有数据库
   max_open_conns: 16
   slow_threshold: 200ms
 
-grpc:                      # 可选：还要实现 GRPCRegistrar 才会监听
+grpc:                      # 可选：需挂载 grpcx.Module() 且实现 grpcx.Registrar 才会监听
   addr: ":9090"
   dial_timeout: 3s
   health: true             # 内置 grpc.health.v1，默认开

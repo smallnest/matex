@@ -224,6 +224,22 @@ defer cancel()</code></pre>
 				<a href="resilience.html">稳定性防护</a>）。
 			</p>
 
+			<h2>维护模式</h2>
+			<p>
+				<code>httpx.Maintenance(cfg)</code> 是一个挂在 <code>UseOuter</code> 的文件开关：当
+				<code>cfg.File</code> 存在时，所有业务流量统一返回 <code>503 {"code":50300,"msg":"service in maintenance","data":null}</code> 并附带
+				<code>Retry-After</code> 响应头；<code>/healthz</code> 与 <code>/readyz</code> 探针始终放行，以免触发 K8s 误重启。
+			</p>
+			<pre><code class="language-go">srv.UseOuter(httpx.Maintenance(httpx.MaintenanceConfig{
+    File:       "/var/run/matex.maintenance", // 文件出现即切入维护模式
+    Secret:     os.Getenv("MAINT_SECRET"),   // 可选：带 X-Maintenance-Secret 请求头的运维调用可穿透
+    RetryAfter: 60,                          // 秒，未设或 &lt;=0 时按至少 60 秒输出
+    StatTTL:    time.Second,                 // 0 默认缓存 stat 结果 1s；&lt;0 每次实时 stat
+}))</code></pre>
+			<p>
+				秘钥比对走 <code>subtle.ConstantTimeCompare</code>（常量时间比较），防时序侧信道；默认 1 秒的 <code>stat</code> 缓存避免大流量下频繁打文件系统。
+			</p>
+
 			<h2>相关示例</h2>
 			<ul>
 				<li><a href="../../examples/http.html">examples/http</a>：路由、封套、中间件、HandleRaw。</li>

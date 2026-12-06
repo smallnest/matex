@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>持久化工作流 — matex</title>
+		<meta
+			name="description"
+			content="pkg/core/workflow：基于步骤日志的确定性重放引擎、Sleep/Wait/Suspend、失败补偿、租约丧失取消步骤上下文与分批 Prune。"
+		/>
+		<link rel="stylesheet" href="../../assets/site.css" />
+	</head>
+	<body data-page="guide/concepts/workflow">
+		<a class="skip-link" href="#main">跳到正文</a>
+		<main id="main" class="content prose">
+			<h1>持久化工作流</h1>
+			<p class="lede">
+				<code>pkg/core/workflow</code> 把多步长流程写成一个普通 Go <code>Handle(run *workflow.Run) error</code> 方法：每步产出实时写入数据库（<code>DBStore</code>），服务崩溃、重启或等待几天后再恢复时，已完成的步骤直接返回保存的值，从断点继续往下走。
+			</p>
+
+			<h2>核心模型与常用原语</h2>
+			<pre><code class="language-go">type Checkout struct {
+	OrderID int64 `json:"order_id"`
+}
+
+func (w *Checkout) Handle(run *workflow.Run) error {
+	// 1. Step[T]：带返回值的持久步骤（支持 Tries / Backoff / Timeout）
+	chargeID, err := workflow.Step(run, "charge", func(ctx context.Context) (string, error) {
+		return chargePayment(ctx, w.OrderID)
+	}, workflow.Tries(3), workflow.Backoff(10*time.Second, time.Minute))
+	if err != nil {
+		// 2. Do：无返回值补偿步骤（仅在 charge 彻底耗尽重试时执行）
+		_ = run.Do("refund", func(ctx context.Context) error { return refundOrder(ctx, w.OrderID) })
+		return err
+	}
+
+	// 3. Sleep / Wait / Suspend：释放 worker 与租约，到点或被 Resume 后恢复重放
+	approved, err := workflow.Wait[bool](run, "manual-review")
+	if err != nil || !approved {
+		return err
+	}
+	return run.Do("ship", func(ctx context.Context) error { return shipOrder(ctx, w.OrderID, chargeID) })
+}</code></pre>
+			<div class="table-wrap">
+				<table>
+					<thead>
+						<tr>
+							<th>原语</th>
+							<th>作用与持久语义</th>
+						</tr>
+					</thead>
+					<tbody>
+						<tr><td><code>workflow.Step[T](run, name, fn, opts...)</code> / <code>run.Step</code> / <code>run.Do</code></td><td>执行副作用并保存 JSON 结果；重放命中时直接解码返回，不重跑 <code>fn</code>；位置或类型变更时报错 <code>*ReplayError</code></td></tr>
+						<tr><td><code>run.Sleep(d)</code></td><td>挂起当前运行（状态 <code>sleeping</code>），到时间后再由 <code>Runner</code> 唤醒重放</td></tr>
+						<tr><td><code>workflow.Wait[T](run, name)</code> / <code>run.Suspend()</code></td><td>挂起等待外部调用 <code>r.Resume(ctx, runID, name, payload)</code>；<code>Suspend</code> 仅等待门控释放</td></tr>
+						<tr><td><code>r.Start</code> / <code>r.StartOnce(ctx, key, w, opts...)</code></td><td>按唯一 <code>run_key</code> 去重启动（支持 <code>Attribute</code>、<code>OnDelay</code>、<code>PurgeWhenFinished</code>）</td></tr>
+						<tr><td><code>r.Info</code> / <code>r.List(ctx, Filter{...})</code> / <code>r.Prune</code></td><td>查看状态与步骤明细（<code>List</code> 用 <code>EntriesFor</code> 两跳加载，无 N+1 查询）；<code>Prune</code> 每事务 500 条分批清理已结束运行</td></tr>
+					</tbody>
+				</table>
+			</div>
+
+			<h2>确定性重放与租约隔离</h2>
+			<figure class="mermaid-figure">
+				<pre class="mermaid">
+sequenceDiagram
+    autonumber
+    participant R as workflow.Runner
+    participant DB as DBStore (Postgres/MySQL/SQLite)
+    participant H as Handle(run)
+    R->>DB: Claim(id, now, leaseToken)
+    R->>R: 启动 renewLoop 定期续约
+    R->>H: 传入历史 Steps + 绑定 stepCtx
+    H->>DB: Step("charge") 已是 done → 直接读旧结果
+    H->>DB: Wait("manual-review") 未就绪 → Record waiting + suspend
+    H-->>R: 释放 leaseToken，状态置 waiting
+    Note over DB: 外部调用 Resume("manual-review", true)
+    R->>DB: 重新 Claim → 重放并继续执行 Step("ship")
+				</pre>
+				<figcaption>
+					步骤游标必须确定性：<code>Handle</code> 内分支只能依赖持久化输入或 <code>Step</code>/<code>Wait</code> 返回值，禁止读未持久化内存状态或随机数。
+				</figcaption>
+			</figure>
+			<ul>
+				<li><b>租约丧失立即取消步骤</b>：<code>DBStore</code> 所有写入与续约都强制 <code>lease_token = ? AND locked_till &gt; now</code>；一旦 <code>renewLoop</code> 发现租约失效，立刻取消当前 <code>stepCtx</code>，阻断慢步骤继续制造过期副作用。</li>
+				<li><b>停机不损耗重试次数</b>：worker 收到退出信号取消执行时，以脱离原取消信号的 <code>WithoutCancel</code> 有界超时保留当前步骤进 <code>pending</code>，不会错误消耗有限 <code>Tries</code>。</li>
+				<li><b>typed-nil 值接收者注册安全</b>：<code>r.Register((*MyFlow)(nil))</code> 时会自动为值接收者安全构造零值探测 <code>WorkflowName()</code>。</li>
+			</ul>
+
+			<h2>相关示例</h2>
+			<ul>
+				<li><a href="../../examples/workflow.html">examples/workflow</a>：订单结账编排（扣款 → 重试/补偿 → 发货）实战。</li>
+				<li><a href="queue.html">任务队列</a>：单步异步作业的更轻量选择。</li>
+			</ul>
+		</main>
+		<script src="../../assets/mermaid.min.js" defer></script>
+		<script src="../../assets/search-index.js" defer></script>
+		<script src="../../assets/site.js" defer></script>
+	</body>
+</html>

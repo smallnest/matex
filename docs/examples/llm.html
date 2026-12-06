@@ -38,8 +38,8 @@
 				<li><b>统一访问</b>：功能选项建 client（<code>WithBaseURL</code> /
 					<code>WithAPIKey</code> / <code>WithModel</code> / <code>WithTimeout</code> /
 					<code>WithMaxTokens</code>），<code>Chat</code> 一次拿完整响应。</li>
-				<li><b>流式事件</b>：<code>ChatStream</code> 返回一个统一事件通道
-					（<code>EventText / EventToolCall / EventUsage / EventDone / EventError</code>）。</li>
+				<li><b>流式事件</b>：<code>ChatStream</code> 返回同步 <code>*Stream</code>
+					（<code>EventText / EventToolCall / EventUsage / EventDone</code>），错误经 <code>stream.Err()</code> 获取。</li>
 				<li><b>Jev 决策问答</b>：<code>Decide</code> 回答<b>带类型的问题</b>——
 					<code>choice</code>（从 criteria 里选一项）与 <code>score</code>（按 bands 打分）。</li>
 				<li><b>可选重试</b>：<code>WithRetry(retry.Config{Attempts: 3})</code>
@@ -77,14 +77,15 @@ if err != nil {
 			<h2>流式调用</h2>
 			<p>
 				来自 <code>main.go</code> 的 ChatStream 段。事件是统一的，所以调用方不关心
-				上游是 SSE 还是别的分片方式；提前退出用 <code>llm.StopStream(ch)</code>
-				释放连接与 goroutine（示例是消费到底）。
+				上游是 SSE 还是别的分片方式；<code>defer stream.Close()</code> 保证提前退出时也能关闭响应体并释放连接。
 			</p>
-			<pre><code class="language-go">ch, err := c.ChatStream(context.Background(), req)
+			<pre><code class="language-go">stream, err := c.ChatStream(context.Background(), req)
 if err != nil {
 	fatalf("ChatStream: %v", err)
 }
-for ev := range ch {
+defer stream.Close()
+for stream.Next() {
+	ev := stream.Event()
 	switch ev.Kind {
 	case llm.EventText:
 		fmt.Print(ev.Text)
@@ -94,9 +95,10 @@ for ev := range ch {
 		fmt.Printf("\n[usage] in=%d out=%d total=%d\n", ev.Usage.InputTokens, ev.Usage.OutputTokens, ev.Usage.TotalTokens)
 	case llm.EventDone:
 		fmt.Printf("[done] finish=%s\n", ev.Stop)
-	case llm.EventError:
-		fatalf("stream: %v", ev.Err)
 	}
+}
+if err := stream.Err(); err != nil {
+	fatalf("stream: %v", err)
 }</code></pre>
 
 			<figure class="mermaid-figure">

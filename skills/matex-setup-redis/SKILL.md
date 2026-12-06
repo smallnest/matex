@@ -18,7 +18,7 @@ redis:
   db: 0
 ```
 
-留空/删除 `redis:` 段即禁用（`env.Redis()` 返回 `ok=false`；业务必需时用 `env.RequireRedis()` 让启动失败）。本地 `make dev` 起 redis。
+留空/删除 `redis:` 段即禁用（`redis.From(env)` 返回 `ok=false`；业务必需时用 `redis.Require(env)` 让启动失败；需在 `verticle.Run` 挂载 `verticle.With(redis.Module())`）。本地 `make dev` 起 redis。
 
 ### 2. 缓存读写（cache-aside）
 

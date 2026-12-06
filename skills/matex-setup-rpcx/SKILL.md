@@ -5,7 +5,7 @@ description: 在 matex 中接入 rpcx 微服务：配置 rpcx 段、注册 rpcx 
 
 # 接入 rpcx 微服务
 
-rpcx（github.com/smallnest/rpcx）是纯 Go 的 RPC 框架，**无需 IDL**——服务是普通 struct，方法签名 `func(ctx, *Args, *Reply) error`。matex 的 verticle 统一管理其生命周期：配置 `rpcx:` 段即创建 server，服务实现 `verticle.RPCXRegistrar` 注册，client 用 `env.RPCXClient` 初始化（自动关闭清理）。
+rpcx（github.com/smallnest/rpcx）是纯 Go 的 RPC 框架，**无需 IDL**——服务是普通 struct，方法签名 `func(ctx, *Args, *Reply) error`。matex 由 `rpcx.Module()` 接入生命周期：在 `verticle.Run` 挂载 `verticle.With(rpcx.Module())`，配置 `rpcx:` 段即创建 server，服务实现 `rpcx.Registrar` 注册，client 用 `rpcx.PeerClientEnv` 初始化（自动关闭清理）。
 
 ## 步骤
 
@@ -50,13 +50,13 @@ func (s *DemoService) RegisterRPCX(g *rpcxserver.Server) error {
 
 ```go
 // 点对点（直连一个地址）
-xc, err := env.RPCXClient("Greeter", "demo:8972")   // 或 "tcp@demo:8972"
+xc, err := rpcx.PeerClientEnv(env, "Greeter", "demo:8972")   // 或 "tcp@demo:8972"
 if err != nil { return err }
 
 // 带注册中心（etcd 等，需 import rpcx client 包）
 d, err := rpcxclient.NewEtcdV3Discovery(basePath, servicePath, []string{etcdAddr}, nil)
 if err != nil { return err }
-xc := env.RPCXClientWith("Greeter", d)
+xc := rpcx.ClientWithEnv(env, "Greeter", d)
 
 // 调用
 reply := &GreetReply{}
@@ -69,7 +69,7 @@ err = xc.Call(ctx, "Greet", &GreetArgs{Name: "world"}, reply)
 - `RPCXClient` 默认 Failtry + RandomSelect + DefaultOption；需要 Failover/自定义重试时用 `RPCXClientWith` 自建。
 - client 由 verticle 在关闭时 `Close`，无需手动管理。
 - 服务发现：单实例直连用 `RPCXClient`；多实例/动态寻址用 `RPCXClientWith` + etcd/consul discovery（rpcx 原生支持）。
-- 实现了 `RPCXRegistrar` 才监听端口；只配地址不实现接口会告警且不监听。健康检查走 HTTP 的 `/healthz` `/readyz`。
+- 实现了 `rpcx.Registrar` 才监听端口；只配地址不实现接口会告警且不监听。健康检查走 HTTP 的 `/healthz` `/readyz`。
 - **链路追踪自动生效**：服务端 plugin + 客户端包装都内置 `traceparent` 传播，业务代码零改动。已知限制：handler 内 `obs.StartSpan` 的子 span 不会自动挂在 RPC server span 下（OTel ctx 键不能从外部写入），跨进程的 client→server 父子链完整。
 
 ## gRPC vs rpcx 怎么选

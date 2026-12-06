@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>clock — 从上下文取可控时间 — matex</title>
+		<meta name="description" content="examples/clock：业务读 clock.Now(ctx)，测试用 clock.WithFake 在微秒内跳过 24 小时过期逻辑。" />
+		<link rel="stylesheet" href="../assets/site.css" />
+	</head>
+	<body data-page="examples/clock">
+		<a class="skip-link" href="#main">跳到正文</a>
+		<main id="main" class="content prose">
+			<h1>clock — 从上下文取可控时间</h1>
+			<p class="lede">
+				<code>pkg/core/clock</code> 是服务里唯一的"现在"来源：业务代码统一读
+				<code>clock.Now(ctx)</code>，未注入时回落到 <code>time.Now()</code>；
+				测试注入 <code>clock.Fake</code>，用 <code>Advance</code> / <code>Travel</code> 手工推进时间，不用 <code>time.Sleep</code>。
+			</p>
+
+			<h2>运行</h2>
+			<p>
+				完全离线。HTTP 默认监听 <code>:8086</code>，配置文件是目录里的 <code>config.yaml</code>。
+			</p>
+			<pre><code class="language-bash">go run ./examples/clock
+curl -s localhost:8086/api/v1/session   # started_at / expired / now
+go test ./examples/clock</code></pre>
+
+			<h2>它演示了什么</h2>
+			<ul>
+				<li><b>纯函数式过期判断</b>：<code>Expired(ctx)</code> 从 <code>ctx</code> 读当前时间，行为完全由上下文决定。</li>
+				<li><b>零侵入默认值</b>：生产环境不需要额外装配，<code>clock.Now(ctx)</code> 直接返回真实时钟。</li>
+				<li><b>离线快进测试</b>：24 小时的会话过期边界，在微秒内完成断言。</li>
+			</ul>
+
+			<h2>核心代码</h2>
+			<pre><code class="language-go">// Session 过期判断：只认 ctx 里的时钟
+func (s *Session) Expired(ctx context.Context) bool {
+	return clock.Now(ctx).After(s.StartedAt.Add(s.TTL))
+}
+
+// 测试：用假时钟快进 25 小时
+fake := clock.NewFake(start)
+ctx := clock.WithFake(context.Background(), fake)
+fake.Advance(25 * time.Hour)   // 等价于 fake.Travel(...)</code></pre>
+
+			<h2>相关</h2>
+			<ul>
+				<li><a href="../guide/concepts/testing.html">离线测试</a>：如何把时间、数据库与缓存全部变成可测的离线依赖。</li>
+				<li><a href="index.html">示例索引</a>：全部 25 个可运行示例。</li>
+			</ul>
+		</main>
+		<script src="../assets/mermaid.min.js" defer></script>
+		<script src="../assets/search-index.js" defer></script>
+		<script src="../assets/site.js" defer></script>
+	</body>
+</html>

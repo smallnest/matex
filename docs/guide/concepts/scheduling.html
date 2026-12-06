@@ -63,7 +63,7 @@
 				它<b>只对 interval job 有效</b>，配在别的形态上 <code>Add</code> 会 panic。
 			</p>
 			<pre><code class="language-go">sched := cron.New(cron.Config{
-    Redis:   rc,               // nil = 单副本，不做选主（rc 来自 env.Redis()）
+    Redis:   rc,               // nil = 单副本，不做选主（rc 来自 redis.From(env)）
     Timeout: s.cfg.JobTimeout, // 单次运行的上限
 })
 sched.Add(
@@ -83,7 +83,7 @@ sched.Add(
     if err := env.DecodeService(&s.cfg); err != nil {
         return err
     }
-    rc, ok := env.Redis()
+    rc, _ := redis.From(env)
     s.sched = cron.New(cron.Config{Redis: rc, Timeout: s.cfg.JobTimeout})
     s.sched.Add(s.jobs(...)...)
 

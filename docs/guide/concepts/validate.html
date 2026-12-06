@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="zh-CN">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>输入校验与 JSON — matex</title>
+		<meta
+			name="description"
+			content="pkg/core/validate 与 pkg/core/jsonx：Go 1.27 encoding/json/v2、typePlan 缓存、单遍流式绑定与结构化 422 校验错误。"
+		/>
+		<link rel="stylesheet" href="../../assets/site.css" />
+	</head>
+	<body data-page="guide/concepts/validate">
+		<a class="skip-link" href="#main">跳到正文</a>
+		<main id="main" class="content prose">
+			<h1>输入校验与 JSON</h1>
+			<p class="lede">
+				<code>pkg/core/jsonx</code> 把 Go 1.27 的 <code>encoding/json/v2</code> 统一起来；
+				<code>pkg/core/validate</code> 则负责在进入业务逻辑前完成 JSON / Query 绑定、字段归一化（<code>transform</code>）、存在性区分（<code>Sometimes[T]</code>）与规则校验。
+			</p>
+
+			<h2>jsonx：统一的 v2 JSON 边界</h2>
+			<p>
+				Go 1.27 默认开启 <code>GOEXPERIMENT=jsonv2</code>。<code>jsonx</code> 对外暴露熟悉的名字（<code>Marshal</code>、<code>Unmarshal</code>、<code>Encode</code>、<code>Decode</code>、<code>Value</code>），底层全部走 <code>json/v2</code>：大小写精确匹配、默认 deterministic map key 排序、不转义 HTML。
+			</p>
+			<ul>
+				<li><b><code>jsonx.Duration</code></b>：序列化为人类可读字符串（如 <code>"1s"</code>），反序列化兼容字符串、纳秒数与 <code>null</code>（适用于 <code>queue</code>/<code>workflow</code> 等携带时长字段的结构体）。</li>
+				<li><b><code>jsonx.Value</code></b>：即 <code>jsontext.Value</code>，用于透传或延迟解析的原始 JSON 片段。</li>
+			</ul>
+
+			<h2>Bind、Query 与 Validate</h2>
+			<pre><code class="language-go">type NewUser struct {
+	Name  string                    `json:"name" transform:"trim"`
+	Email string                    `json:"email" transform:"trim|lowercase"`
+	Age   int                       `json:"age"`
+	Bio   validate.Sometimes[*string] `json:"bio"`
+}
+
+func (f *NewUser) Rules() validate.Rules {
+	return validate.For(f,
+		validate.FieldOf(&amp;f.Name, validate.Required, validate.Max(64)),
+		validate.FieldOf(&amp;f.Email, validate.Required, validate.Email),
+		validate.FieldOf(&amp;f.Age, validate.Required, validate.Min(18), validate.Max(120)),
+		validate.FieldOf(&amp;f.Bio, validate.Max(500)),
+	)
+}</code></pre>
+			<div class="table-wrap">
+				<table>
+					<thead>
+						<tr>
+							<th>入口</th>
+							<th>来源</th>
+							<th>失败响应</th>
+						</tr>
+					</thead>
+					<tbody>
+						<tr>
+							<td><code>validate.Bind[T](r)</code></td>
+							<td>HTTP JSON 请求体（带大小与深度边界）</td>
+							<td>格式错 → 400；规则失败 → 422（分字段错误 map）</td>
+						</tr>
+						<tr>
+							<td><code>validate.BindJSON[T](rd)</code></td>
+							<td>任意 <code>io.Reader</code></td>
+							<td>同上，适合非 HTTP 调用</td>
+						</tr>
+						<tr>
+							<td><code>validate.Query[T](r)</code></td>
+							<td>URL 查询参数（支持 <code>TextUnmarshaler</code> 与切片配额限制）</td>
+							<td>同上</td>
+						</tr>
+						<tr>
+							<td><code>validate.Validate(ctx, &amp;f)</code></td>
+							<td>已构造好的 Go 结构体</td>
+							<td>规则失败 → 422（<code>*validate.Error</code> / <code>*errs.Error</code>）</td>
+						</tr>
+					</tbody>
+				</table>
+			</div>
+
+			<h2>为什么不用 struct tag 写校验规则</h2>
+			<p>
+				字段名、JSON 名与 <code>transform:"trim|lowercase"</code> 是结构元数据，适合放 tag；而业务规则放进类型安全的 Go 方法 <code>Rules() validate.Rules</code>，通过 <code>validate.FieldOf(&amp;f.Email, ...)</code> 按字段偏移量直接索引——编译期就能发现拼写错误，也天然支持依赖上下文与条件规则（<code>When</code>、<code>RequiredIf</code>、<code>Same</code>、<code>EachOf</code>、<code>Func</code>）。
+			</p>
+			<p>
+				内部对每个类型通过 <code>sync.Map</code> 缓存 <code>typePlan</code>（预计算偏移量索引、JSON/Query 映射与规则存在标志），并用 <code>jsontext.Decoder</code> 单遍解码同步追踪哪些字段真正在输入中出现（支持 PATCH 部分更新语义，不会在校验前做多余的树分配）。
+			</p>
+
+			<h2>相关示例</h2>
+			<ul>
+				<li><a href="../../examples/validate.html">examples/validate</a>：HTTP JSON 绑定、<code>transform:"lowercase"</code> 与 422 分字段报错。</li>
+				<li><a href="errors.html">错误模型</a>：422 验证错误如何渲染进统一封套。</li>
+			</ul>
+		</main>
+		<script src="../../assets/mermaid.min.js" defer></script>
+		<script src="../../assets/search-index.js" defer></script>
+		<script src="../../assets/site.js" defer></script>
+	</body>
+</html>

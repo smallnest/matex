@@ -6,7 +6,7 @@
 		<title>matex — 大道至简的企业级 Go 脚手架</title>
 		<meta
 			name="description"
-			content="matex 是零 Web 框架、零 ORM 的企业级 Go 脚手架：标准库 + 薄封装，20 个可离线运行的示例，15 个 AI skill。"
+			content="matex 是零 Web 框架、零 ORM 的企业级 Go 脚手架：标准库 + 薄封装，37 个 pkg/core 核心包，25 个可离线运行的示例，15 个 AI skill。"
 		/>
 		<link rel="stylesheet" href="assets/site.css" />
 	</head>
@@ -26,12 +26,12 @@
 					<div class="hero__actions">
 						<a class="btn btn--primary" href="guide/quickstart.html">三分钟起步</a>
 						<a class="btn btn--ghost" href="guide/introduction.html">为什么这样设计</a>
-						<a class="btn btn--ghost" href="examples/index.html">看 20 个示例</a>
+						<a class="btn btn--ghost" href="examples/index.html">看 25 个示例</a>
 					</div>
 					<div class="hero__stats">
-						<div class="hero__stat"><b>25</b><span>pkg/core 基础设施包</span></div>
-						<div class="hero__stat"><b>19</b><span>可离线运行的示例</span></div>
-						<div class="hero__stat"><b>14</b><span>AI skill</span></div>
+						<div class="hero__stat"><b>37</b><span>pkg/core 基础设施包</span></div>
+						<div class="hero__stat"><b>25</b><span>可离线运行的示例</span></div>
+						<div class="hero__stat"><b>15</b><span>AI skill</span></div>
 						<div class="hero__stat"><b>0</b><span>第三方路由 / ORM 依赖</span></div>
 					</div>
 				</div>
@@ -82,15 +82,17 @@ make run</code></pre>
 }
 
 func main() {
-    if err := verticle.Run(context.Background(), &app.DemoService{}); err != nil {
+    if err := verticle.Run(context.Background(), &app.DemoService{},
+        verticle.With(db.Module(), redis.Module()),
+    ); err != nil {
         log.Fatal(err)
     }
 }</code></pre>
 						</div>
 
 						<p>
-							基础设施句柄对业务是私有的，一律经 <code>Env</code> 访问器读取：<code>RequireDB()</code>
-							在未配置时让启动失败，<code>DB()</code> 用逗号-ok 判可用。业务代码里不会出现
+							基础设施通过 <code>verticle.With(...Module())</code> 按需挂载，句柄对业务是私有的，一律经包级访问器读取：<code>db.Require(env)</code>
+							在未配置时让启动失败，<code>db.From(env)</code> 用逗号-ok 判可用。业务代码里不会出现
 							<code>if env.DB != nil</code> 这种话。
 						</p>
 					</div>
@@ -240,10 +242,31 @@ sequenceDiagram
 						>
 						<span class="card__meta">examples/feature · audit</span>
 					</a>
+					<a class="card" href="guide/concepts/validate.html">
+						<span class="card__title">输入校验与 JSON</span>
+						<span class="card__desc"
+							>基于 Go 1.27 json/v2 与 <code>typePlan</code> 缓存；<code>Bind</code>/<code>Query</code>、<code>transform</code> 与结构化 422。</span
+						>
+						<span class="card__meta">examples/validate</span>
+					</a>
+					<a class="card" href="guide/concepts/httpclient.html">
+						<span class="card__title">HTTP 客户端</span>
+						<span class="card__desc"
+							>池化 HTTP/2 Transport、可重播退避重试、熔断集成、跨域脱敏与按行流式解析。</span
+						>
+						<span class="card__meta">pkg/core/httpclient</span>
+					</a>
+					<a class="card" href="guide/concepts/workflow.html">
+						<span class="card__title">并发、队列与工作流</span>
+						<span class="card__desc"
+							><code>task</code> 并发组、<code>event</code> 总线、数据库原生 <code>queue</code> 与可重放 <code>workflow</code>。</span
+						>
+						<span class="card__meta">examples/task · event · queue · workflow</span>
+					</a>
 				</div>
 
 				<p style="margin-block-start: 1.5rem">
-					<a href="examples/index.html">看全部 20 个示例 →</a>
+					<a href="examples/index.html">看全部 25 个示例 →</a>
 				</p>
 			</section>
 

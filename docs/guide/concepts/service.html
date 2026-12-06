@@ -47,8 +47,8 @@ func (s *DemoService) Setup(ctx context.Context, env *verticle.Env) error {
         return err
     }
     deps := helloworld.Deps{Greeting: s.cfg.Greeting}
-    if db, ok := env.DB(); ok { deps.DB = db }          // 可选依赖：逗号-ok
-    if rc, ok := env.Redis(); ok { deps.Redis = rc }
+    if d, ok := db.From(env); ok { deps.DB = d }          // 可选依赖：逗号-ok
+    if rc, ok := redis.From(env); ok { deps.Redis = rc }
     s.hello = helloworld.New(deps)
 
     env.Block("consumer", s.consume)                    // 后台任务随进程生命周期
@@ -62,9 +62,10 @@ func (s *DemoService) BuildRouter(srv *httpx.Server) error {
     return nil
 }</code></pre>
 
-			<h2>Env：基础设施的唯一入口</h2>
+			<h2>Env：按需挂载与包级访问器</h2>
 			<p>
-				业务拿不到 <code>*sql.DB</code> 或 redis 客户端本身，只能经访问器取。<b>同一件事有两个
+				<code>cmd/&lt;service&gt;/main.go</code> 通过 <code>verticle.With(db.Module(), redis.Module(), ...)</code>
+				显式挂载基础设施模块；业务拿不到 <code>*sql.DB</code> 或 redis 客户端本身，只能经包级访问器从 <code>env</code> 取。<b>同一件事有两个
 				访问器</b>，选哪个就表达了这段代码对依赖的期望：
 			</p>
 			<div class="table-wrap">
@@ -78,19 +79,19 @@ func (s *DemoService) BuildRouter(srv *httpx.Server) error {
 					</thead>
 					<tbody>
 						<tr>
-							<td><code>RequireDB()</code></td>
+							<td><code>db.Require(env)</code></td>
 							<td>未配置时返回错误，启动失败</td>
 							<td>没有这个依赖服务就没意义（例如 DAO 层）</td>
 						</tr>
 						<tr>
-							<td><code>DB()</code></td>
+							<td><code>db.From(env)</code></td>
 							<td>返回 <code>(*db.DB, bool)</code></td>
 							<td>依赖可选，没有就走降级路径</td>
 						</tr>
 					</tbody>
 				</table>
 			</div>
-			<p>同样的两套访问器覆盖 <code>Redis</code> / <code>Memcache</code> / <code>Kafka</code>。</p>
+			<p>同样的 <code>From(env)</code> / <code>Require(env)</code> 访问器覆盖 <code>redis</code> / <code>memcache</code> / <code>kafka</code> / <code>auth</code>。</p>
 			<div class="callout callout--note">
 				<span class="callout__label">为什么不是 Dev / Prod 两套装配</span>
 				依赖是否存在是<b>部署事实</b>，不是环境名。本地开发想省掉 Kafka，就删掉那一段配置——
@@ -120,12 +121,12 @@ func (s *DemoService) BuildRouter(srv *httpx.Server) error {
 							<td><code>Ready(ctx) error</code>：<code>/readyz</code> 的判定，返回错误即 503。</td>
 						</tr>
 						<tr>
-							<td><code>GRPCRegistrar</code></td>
-							<td><code>RegisterGRPC(*grpc.Server)</code>：只有实现了才会监听 <code>grpc.addr</code>。</td>
+							<td><code>grpcx.Registrar</code></td>
+							<td><code>RegisterGRPC(*grpc.Server)</code>：挂载 <code>grpcx.Module()</code> 并实现此接口才会监听 <code>grpc.addr</code>。</td>
 						</tr>
 						<tr>
-							<td><code>RPCXRegistrar</code></td>
-							<td><code>RegisterRPCX(*rpcx.Server)</code>：同上，对应 <code>rpcx.addr</code>。</td>
+							<td><code>rpcx.Registrar</code></td>
+							<td><code>RegisterRPCX(*rpcxserver.Server) error</code>：同上，对应 <code>rpcx.Module()</code> 与 <code>rpcx.addr</code>。</td>
 						</tr>
 					</tbody>
 				</table>

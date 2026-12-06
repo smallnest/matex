@@ -185,6 +185,45 @@ func profile(ctx context.Context, _ *http.Request) (any, error) {
 				<code>exp</code> / <code>iss</code> / <code>aud</code>——否则等于允许调用方伪造身份与有效期。
 			</p>
 
+			<h2>策略授权（Policy）</h2>
+			<p>
+				路由级中间件 <code>RequireScope</code> / <code>RequireRole</code> 只检查调用方"有哪些权限标签"，无法判断"能不能改这条订单"。
+				资源级权限走 <code>auth.Policy</code>（<code>func(ctx context.Context, p *auth.Principal) error</code>），写成紧贴领域对象的纯函数：
+			</p>
+			<pre><code class="language-go">// domain/orders/policy.go
+func CanUpdateOrder(o *Order) auth.Policy {
+	return func(ctx context.Context, p *auth.Principal) error {
+		if p.HasRole("admin") || p.Subject == o.OwnerID {
+			return nil
+		}
+		// 返回 404 而非 403：不要向其他租户泄露资源是否存在。
+		return errs.NotFound(40401, "order %d not found", o.ID)
+	}
+}
+
+// handler 里调用：若未经过认证中间件（无 Principal）会 fail-closed 返回 401
+if err := auth.Authorize(ctx, CanUpdateOrder(order)); err != nil {
+	return nil, err
+}</code></pre>
+			<p>多个静态或复合规则可以用组合器拼装后直接用 <code>auth.Authorize</code> 或挂路由中间件 <code>auth.Middleware(policy)</code>：</p>
+			<div class="table-wrap">
+				<table>
+					<thead>
+						<tr>
+							<th>构造器 / 组合器</th>
+							<th>行为</th>
+						</tr>
+					</thead>
+					<tbody>
+						<tr><td><code>auth.Allow()</code> / <code>auth.Deny(msg)</code></td><td>允许任意已认证主体 / 明确拒绝（403）</td></tr>
+						<tr><td><code>auth.All(ps...)</code> / <code>auth.Any(ps...)</code></td><td>全部满足通过 / 任一通过（否则返回最后一条拒绝错误）</td></tr>
+						<tr><td><code>auth.RequireScopePolicy(scopes...)</code></td><td>Principal 必须包含全部列出 scope</td></tr>
+						<tr><td><code>auth.RequireRolePolicy(roles...)</code></td><td>Principal 必须包含全部列出 role</td></tr>
+						<tr><td><code>auth.RequireAnyRolePolicy(roles...)</code></td><td>Principal 至少包含其中任一 role</td></tr>
+					</tbody>
+				</table>
+			</div>
+
 			<h2>默认安全响应头</h2>
 			<p>
 				<code>httpx.New</code> 在链首装好 <code>SecureHeaders</code>，不用你写。

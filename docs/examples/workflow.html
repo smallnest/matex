@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="zh-CN">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>workflow — 持久化多步工作流与补偿 — matex</title>
+		<meta name="description" content="examples/workflow：pkg/core/workflow 把每一步结果写入数据库，崩溃后确定性重放、重试与自动补偿。" />
+		<link rel="stylesheet" href="../assets/site.css" />
+	</head>
+	<body data-page="examples/workflow">
+		<a class="skip-link" href="#main">跳到正文</a>
+		<main id="main" class="content prose">
+			<h1>workflow — 持久化多步工作流与补偿</h1>
+			<p class="lede">
+				<code>pkg/core/workflow</code> 把多步业务编排拆成可落库的步骤日志：每步完成后结果立即持久化到数据库；崩溃或重启后继续推进时，已完成的步骤直接返回保存结果而不再重跑。
+			</p>
+
+			<h2>运行</h2>
+			<p>
+				默认配置使用纯 Go 内存共享 SQLite，完全离线。HTTP 监听 <code>:8088</code>：
+			</p>
+			<pre><code class="language-bash">go run ./examples/workflow
+curl -X POST localhost:8088/api/v1/orders/42/checkout         # 正常完成扣款与发货
+curl -X POST 'localhost:8088/api/v1/orders/7/checkout?fail=1' # 扣款失败一次后退避重试成功
+curl -X POST 'localhost:8088/api/v1/orders/9/checkout?fail=5' # 重试耗尽触发 refund 补偿
+curl localhost:8088/api/v1/runs
+go test ./examples/workflow</code></pre>
+
+			<h2>它演示了什么</h2>
+			<ul>
+				<li><b>确定性重放</b>：每个 <code>Step</code> / <code>Do</code> / <code>Sleep</code> / <code>Wait</code> 按执行游标落库；重启不会重复扣款。</li>
+				<li><b>步骤级策略与补偿</b>：支持 <code>Tries</code>、<code>Backoff</code>、<code>Timeout</code>，以及失败后走明确的 <code>refund</code> 补偿步骤。</li>
+				<li><b>数据库租约与无 N+1 查询</b>：<code>DBStore</code> 带 <code>locked_till &gt; now</code> 隔离与丢租约自动取消步骤上下文；<code>Runner.List</code> 通过 <code>EntriesFor</code> 两跳加载全部步骤。</li>
+			</ul>
+
+			<h2>核心代码</h2>
+			<pre><code class="language-go">store := workflow.NewDBStore(d)
+_ = store.CreateTables(ctx)
+
+r, err := workflow.New(workflow.Config{
+	Store:        store,
+	PollInterval: s.cfg.PollInterval,
+})
+_ = r.Register(&amp;Checkout{})
+env.Block("workflow", r.Run)</code></pre>
+
+			<h2>相关</h2>
+			<ul>
+				<li><a href="../guide/concepts/workflow.html">持久化工作流</a>：确定性重放、租约取消与工作流选型。</li>
+				<li><a href="queue.html">examples/queue</a>：单步持久化任务队列。</li>
+				<li><a href="index.html">示例索引</a>：全部 25 个可运行示例。</li>
+			</ul>
+		</main>
+		<script src="../assets/mermaid.min.js" defer></script>
+		<script src="../assets/search-index.js" defer></script>
+		<script src="../assets/site.js" defer></script>
+	</body>
+</html>

@@ -5,7 +5,7 @@ description: 在 matex 中接入 Kafka：配置 kafka 段、生产者发送、�
 
 # 接入 Kafka
 
-Kafka 经 `pkg/core/kafka` 使用（franz-go 封装），业务不 import franz-go。生产者由 verticle 按配置自动建，业务经 `env.Kafka()`（逗号-ok）/ `env.RequireKafka()` 取；消费者在 `Setup` 里用 `env.Block` 注册。
+Kafka 经 `pkg/core/kafka` 使用（franz-go 封装），业务不 import franz-go。在 `verticle.Run` 传 `verticle.With(kafka.Module())`，生产者由框架按配置自动建，业务经 `kafka.From(env)`（逗号-ok）/ `kafka.Require(env)` 取；消费者在 `Setup` 里用 `env.Block` 注册。
 
 ## 步骤
 
@@ -16,19 +16,19 @@ kafka:
   brokers: ${KAFKA_BROKERS:localhost:9092}   # 逗号分隔也可
 ```
 
-留空/删除 `kafka:` 段即禁用（`env.Kafka()` 返回 `ok=false`）。本地 `make dev` 起 kafka（bitnami KRaft 单节点）。消费者的开关属于**服务段**配置（见步骤 3 的 `<name>.consume`），不放 kafka 段。
+留空/删除 `kafka:` 段即禁用（`kafka.From(env)` 返回 `ok=false`）。本地 `make dev` 起 kafka（bitnami KRaft 单节点）。消费者的开关属于**服务段**配置（见步骤 3 的 `<name>.consume`），不放 kafka 段。
 
 ### 2. 生产者
 
 `Setup` 里 verticle 已经建好生产者，用逗号-ok 取到后注入 domain：
 
 ```go
-if p, ok := env.Kafka(); ok {
+if p, ok := kafka.From(env); ok {
 	s.foo.Producer = p
 }
 ```
 
-消费者需要生产者时可改用 `env.RequireKafka()`：未配置 `kafka:` 段时直接让启动失败。
+消费者需要生产者时可改用 `kafka.Require(env)`：未配置 `kafka:` 段时直接让启动失败。
 
 发送：
 
@@ -49,7 +49,7 @@ if err := s.deps.Producer.SendJSON(ctx, "topic", "key", payload); err != nil { .
 
 ```go
 if s.cfg.Consume {
-	cfg := env.KafkaCfg // 与生产者同 brokers/client_id
+	cfg, _ := kafka.ConfigFrom(env) // 与生产者同 brokers/client_id
 	env.Block("my-consumer", func(ctx context.Context) error {
 		return kafka.RunConsumer(ctx, cfg, "my-group", []string{"topic"}, s.foo.Handle)
 	})
@@ -70,8 +70,9 @@ kafka:
 
 ```go
 env.Block("my-consumer", func(ctx context.Context) error {
-	dlq, _ := env.RequireKafka() // 业务不必再建一个生产者
-	return kafka.RunConsumerDLQ(ctx, env.KafkaCfg, "my-group", []string{"my.events"}, s.foo.Handle, dlq)
+	dlq, _ := kafka.Require(env) // 业务不必再建一个生产者
+	cfg, _ := kafka.ConfigFrom(env)
+	return kafka.RunConsumerDLQ(ctx, cfg, "my-group", []string{"my.events"}, s.foo.Handle, dlq)
 })
 ```
 

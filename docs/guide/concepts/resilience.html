@@ -146,7 +146,7 @@ srv.Handle("POST", "/api/v1/payments", s.pay)</code></pre>
 			<p>
 				<code>NewMemory()</code> 只适合单实例与测试：多副本下每个实例只去重自己那份流量，
 				看起来生效、实际漏一半。生产用 <code>NewRedis(rc)</code>，<code>rc</code> 在
-				<code>Setup</code> 里从 <code>env.Redis()</code> 取。
+				<code>Setup</code> 里从 <code>redis.From(env)</code> 取。
 			</p>
 
 			<h2>熔断：停止打一个已经挂掉的下游</h2>

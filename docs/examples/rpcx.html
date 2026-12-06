@@ -6,7 +6,7 @@
 		<title>rpcx — 无需 IDL 的 RPC — matex</title>
 		<meta
 			name="description"
-			content="examples/rpcx：一个普通 struct 就是 rpcx 服务，RPCXRegistrar 注册，env.RPCXClient 懒连接调用。"
+			content="examples/rpcx：一个普通 struct 就是 rpcx 服务，rpcx.Registrar 注册，rpcx.PeerClientEnv 懒连接调用。"
 		/>
 		<link rel="stylesheet" href="../assets/site.css" />
 	</head>
@@ -18,7 +18,7 @@
 				<code>pkg/core/rpcx</code> 管 rpcx 的生命周期。它和 gRPC 最大的区别：
 				<b>没有 IDL、没有代码生成</b>——一个服务就是一个普通 struct，导出方法签名对上
 				就能被调用。服务端由 <code>verticle.Run</code> 按 <code>rpcx:</code> 段创建，
-				客户端在 <code>Setup</code> 里用 <code>env.RPCXClient</code> 建立。
+				客户端在 <code>Setup</code> 里用 <code>rpcx.PeerClientEnv</code> 建立。
 			</p>
 
 			<h2>运行</h2>
@@ -37,12 +37,12 @@ curl -i localhost:8080/api/v1/greet-remote/world   # 真实 rpcx 往返（target
 			<ul>
 				<li><b>服务即 struct</b>：方法签名 <code>func(ctx, *Args, *Reply) error</code>，
 					参数与返回值是导出字段的 struct（默认 gob 编码）。</li>
-				<li><b>注册走 hook</b>：实现 <code>RegisterRPCX</code>，由
+				<li><b>注册走 hook</b>：实现 <code>rpcx.Registrar</code>（<code>RegisterRPCX</code>），由
 					<code>verticle.Run</code> 在 serve 之前调用，且<b>只在配了 <code>rpcx:</code>
 					段时</b>才调用。</li>
 				<li><b>本地调用 vs 远程调用</b>：<code>greetLocal</code> 直接调服务方法（无网络），
 					<code>greetRemote</code> 走真实 rpcx 客户端。</li>
-				<li><b>懒连接</b>：和 gRPC 不同，<code>RPCXClient</code> 不在 Setup 时探测连通性，
+				<li><b>懒连接</b>：和 gRPC 不同，<code>PeerClientEnv</code> 不在 Setup 时探测连通性，
 					第一次 <code>Call</code> 才拨号——所以 target 填自己也能跑通。</li>
 				<li><b>错误跨边界只剩消息</b>：<code>errs.Kind</code> 与业务 code 传不过去，
 					客户端要把错误再映射回自己的 code。</li>

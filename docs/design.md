@@ -77,13 +77,13 @@ type Service interface {
 
 ```
 config.LoadMap → 框架段(ParseMap) + 服务段(按 Name 取)
-→ 配置中心（配了 `nacos:` 段或 `WithConfig` 才连）：拉框架段逐键覆盖 + 服务段替换，首次失败即退出
+→ 配置中心（挂了 `nacos.Module()` 且配了 `nacos:` 段，或 `WithConfig` 才连）：拉框架段逐键覆盖 + 服务段替换，首次失败即退出
 → obs.Init（日志先行）→ obs.InitTracing（配了 trace 段才建 provider）
 → 未知框架键告警 → feature.Configure（`feature:` 段）
-→ 按配置初始化 db/redis/memcache/kafka/auth（配了才建，未配 nil）
+→ 按挂载模块初始化 db / redis / memcache / kafka / auth（配了才建，未挂载/未配则不存在）
 → svc.Setup(ctx, env)
 → httpx.New（/healthz /readyz /metrics /version，+ http.pprof 时挂 /debug/pprof/）+ svc.BuildRouter
-→ gRPC/rpcx 仅在服务实现了对应 Registrar 时才监听（只配了地址但没实现接口 → 告警、不监听）
+→ gRPC/rpcx 仅在挂载对应模块且服务实现了 `grpcx.Registrar` / `rpcx.Registrar` 时才监听（只配了地址但没实现接口 → 告警、不监听）
 → 运行（信号 → 优雅退出：先停 Block 里的定时任务，再 flush trace，最后关基础设施）；配置文件 watch → ConfigWatcher 回调
 ```
 
@@ -94,9 +94,9 @@ config.LoadMap → 框架段(ParseMap) + 服务段(按 Name 取)
 不引入依赖注入框架，用**显式 Deps 结构**：
 
 ```go
-db, _ := env.DB()
-redis, _ := env.Redis()
-s.hello = helloworld.New(helloworld.Deps{DB: db, Redis: redis, ...})
+d, _ := db.From(env)
+rc, _ := redis.From(env)
+s.hello = helloworld.New(helloworld.Deps{DB: d, Redis: rc, ...})
 ```
 
 理由：编译期类型安全、无魔法、AI 易读易生成。代价是装配代码手写——但装配点集中在 `internal/app` 一处，可接受。

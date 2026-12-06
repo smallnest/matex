@@ -80,7 +80,7 @@ func (s *rpcxService) RegisterRPCX(srv *rpcxserver.Server) error {
 				<span class="callout__label">配了地址但没实现接口 = 不监听 + 告警</span>
 				一个没有任何服务的端口只会招来误路由的流量和一个虚假的健康表象。所以 verticle 的
 				规则是：<b>没有 registrar 就没有 listener</b>，只记一条 warn。这个判断是运行时的接口
-				断言 <code>svc.(GRPCRegistrar)</code>，不是配置开关。
+				断言 <code>svc.(grpcx.Registrar)</code> / <code>svc.(rpcx.Registrar)</code>（并在启动时挂载对应 <code>Module()</code>），不是配置开关。
 			</div>
 			<pre><code class="language-yaml">grpc:
   addr: ":9090"        # 留空/删除即禁用 server
@@ -143,28 +143,28 @@ srv.SetServing("greeter.Greeter", healthpb.HealthCheckResponse_NOT_SERVING)</cod
 
 			<h2>客户端</h2>
 			<pre><code class="language-go">// gRPC：fail-fast。dial_timeout（默认 3s）内确认 READY，连不上就返回错误。
-conn, err := env.GRPCClient(ctx, "user-svc:9090")
+conn, err := grpcx.DialEnv(ctx, env, "user-svc:9090")
 if err != nil {
 	return err   // 依赖不可达 = 启动失败，而不是第一个请求失败
 }
 s.users = pb.NewUserClient(conn)</code></pre>
-			<pre><code class="language-go">// rpcx：对单点地址用 RPCXClient。
-c, err := env.RPCXClient("Greeter", "user-svc:8972")   // 或 "quic@user-svc:8972"
+			<pre><code class="language-go">// rpcx：对单点地址用 PeerClientEnv。
+c, err := rpcx.PeerClientEnv(env, "Greeter", "user-svc:8972")   // 或 "quic@user-svc:8972"
 if err != nil {
 	return err
 }
 s.client = c
 
-// 需要 etcd / consul 发现或多个服务端时换 RPCXClientWith。
-xc := env.RPCXClientWith("Greeter", discovery)</code></pre>
+// 需要 etcd / consul 发现或多个服务端时换 ClientWithEnv。
+xc := rpcx.ClientWithEnv(env, "Greeter", discovery)</code></pre>
 			<ul>
 				<li>
-					<b>连接由框架关</b>：<code>env.GRPCClient</code> / <code>env.RPCXClient</code> /
-					<code>env.RPCXClientWith</code> 都注册了关闭函数，<code>Setup</code> 里不用
+					<b>连接由框架关</b>：<code>grpcx.DialEnv</code> / <code>rpcx.PeerClientEnv</code> /
+					<code>rpcx.ClientWithEnv</code> 都注册了关闭函数，<code>Setup</code> 里不用
 					<code>defer conn.Close()</code>。
 				</li>
 				<li>
-					<b>传输默认明文</b>（集群内内网）。要对端 TLS 就给 <code>env.GRPCClient</code> 传
+					<b>传输默认明文</b>（集群内内网）。要对端 TLS 就给 <code>grpcx.DialEnv</code> 传
 					<code>grpc.WithTransportCredentials(...)</code>；rpcx 传输由 <code>network</code>
 					决定。
 				</li>
@@ -218,7 +218,7 @@ sequenceDiagram
     participant P as 对端服务
     participant PS as grpcx.Server
     Note over B: Setup
-    B->>P: env.GRPCClient(ctx, target)
+    B->>P: grpcx.DialEnv(ctx, env, target)
     B->>P: 连接直到 READY（dial_timeout 内）
     P-->>B: READY / 超时即返回 error（启动失败）
     Note over C,P: 运行期

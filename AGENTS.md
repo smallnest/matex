@@ -16,7 +16,7 @@ matex 是一个**大道至简**的企业级 Go 脚手架：零 Web 框架、零 
 cmd/<service>/            一个二进制一个部署单元
 internal/app/             实现 verticle.Service（Name/Setup/BuildRouter）
 internal/domain/<name>/   业务域：handler.go（HTTP 边界）+ service.go（业务）+ dao.go（数据）
-pkg/core/                 基础设施：config/db/redis/memcache/kafka/httpx/obs/errs/verticle/app/feature/audit
+pkg/core/                 基础设施（37 个包）：config/nacos/db/redis/memcache/kafka/httpx/obs/errs/verticle/app/auth/grpcx/rpcx/httpclient/jsonx/validate/task/event/queue/workflow/llm/feature/audit/...
 configs/config.yaml       配置（框架段 + 每服务一段，段 key = Service.Name()）
 migrations/*.sql          数据库迁移（文件名序执行，追加不修改）
 examples/<feature>/       每个能力一个可运行示例（离线可跑、带测试；见 examples/README.md）
@@ -25,7 +25,7 @@ skills/                   AI skill（matex-add-domain、matex-setup-*）
 
 ## 关键概念
 
-- **verticle.Service**：部署单元 = 一个 `Name()` + `Setup(ctx, env)` + `BuildRouter(srv)`。`verticle.Run` 统一驱动：加载配置 → 初始化基础设施（配了才建）→ Setup → 建 HTTP server → BuildRouter → 运行 → 优雅退出。基础设施句柄对业务是**私有**的，一律经 `Env` 访问器读取：`RequireDB()`（/`RequireRedis`/`RequireMemcache`/`RequireKafka`）在未配置时让启动失败，`DB()`（/`Redis`/`Memcache`/`Kafka`）逗号-ok 判可用。不写 `if env.DB != nil`。
+- **verticle.Service**：部署单元 = 一个 `Name()` + `Setup(ctx, env)` + `BuildRouter(srv)`。`verticle.Run` 统一驱动：加载配置 → 初始化已挂载的 `verticle.Module()`（配了才建）→ Setup → 建 HTTP server → BuildRouter → 运行 → 优雅退出。业务通过 `verticle.With(db.Module(), redis.Module(), ...)` 挂载基础设施模块，并在 `Setup` 中经各包访问器读取：`db.Require(env)`（/`redis.Require`/`memcache.Require`/`kafka.Require`/`auth.Require`）在未配置时让启动失败，`db.From(env)`（/`redis.From`/`memcache.From`/`kafka.From`/`auth.From`）逗号-ok 判可用；gRPC / rpcx 通过 `grpcx.DialEnv` / `rpcx.PeerClientEnv` 拨号并实现 `grpcx.Registrar` / `rpcx.Registrar`。不写 `if env.DB != nil`。
 - **配置热更**：实现 `verticle.ConfigWatcher` 接口，`OnServiceConfigChange(raw map[string]any)` 会收到服务段新内容。
 - **跨进程追踪自动生效**：HTTP（obs）、gRPC（grpcx 拦截器）、rpcx（plugin + 客户端包装）都自动传播 W3C traceparent，业务零代码；关闭 tracing 时全为 no-op。
 - **功能开关**：`feature.Register(Flag{...})` 声明，`Flag.Enabled()` 在**每个请求处**读；`verticle` 把 `feature:` 配置段灌入，`FEATURE_<NAME>` 环境变量与 `feature.Set` 更高优先。
@@ -53,6 +53,7 @@ make migrate DSN=postgres://...            # 默认 postgres；-driver 可切 sq
 - 接链路追踪 → `matex-setup-tracing`
 - 加限流/幂等/熔断/重试 → `matex-setup-resilience`
 - 接数据库 → `matex-setup-database`
+- 接 Nacos 配置中心 → `matex-setup-nacos`
 - 加缓存（防击穿/防雪崩）→ `matex-setup-cache`
 - 加定时任务（多副本选主）→ `matex-setup-cron`
 - 接 redis → `matex-setup-redis`

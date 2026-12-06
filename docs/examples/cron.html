@@ -95,12 +95,12 @@ curl -s localhost:8084/version         # 内置的构建信息端点</code></pre
 
 			<h2>装配与启动</h2>
 			<p>
-				同样来自 <code>examples/cron/main.go</code>。注意 <code>env.Redis()</code> 是
+				同样来自 <code>examples/cron/main.go</code>。注意 <code>redis.From(env)</code> 是
 				逗号-ok 形式：没配 redis 时 <code>rc</code> 为 nil、<code>ok</code> 为 false，
 				直接传给 <code>cron.Config.Redis</code> 就表示单副本模式，调用点不需要判空。
 			</p>
 			<pre><code class="language-go">	s.stats = newJobStats()
-	rc, ok := env.Redis()
+	rc, ok := redis.From(env)
 	s.redis = rc
 	s.sched = cron.New(cron.Config{
 		// nil when redis is not configured: one replica, no election needed.
@@ -213,7 +213,7 @@ curl -s localhost:8084/api/v1/jobs   # 计数按 interval 增长，而不是两�
 				</a>
 				<a class="card" href="index.html">
 					<span class="card__title">示例索引</span>
-					<span class="card__desc">全部 20 个可运行示例。</span>
+					<span class="card__desc">全部 25 个可运行示例。</span>
 				</a>
 			</div>
 

@@ -123,8 +123,8 @@ flowchart TD
     G1 --> H["svc.Setup(ctx, env)<br/>解码服务段、装配 domain"]
     H --> I["httpx.New + svc.BuildRouter<br/>/healthz /readyz /metrics /version"]
     I --> J{"实现了 Registrar 吗"}
-    J -->|GRPCRegistrar| J1["监听 grpc.addr"]
-    J -->|RPCXRegistrar| J2["监听 rpcx.addr"]
+    J -->|grpcx.Registrar| J1["监听 grpc.addr"]
+    J -->|rpcx.Registrar| J2["监听 rpcx.addr"]
     J -->|都没有| J3["告警且不监听<br/>避免空端口被探活误判"]
     J1 --> K["运行"]
     J2 --> K

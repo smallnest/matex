@@ -30,6 +30,7 @@
 				{ path: "guide/concepts/service", label: "服务与生命周期" },
 				{ path: "guide/concepts/config", label: "配置" },
 				{ path: "guide/concepts/http", label: "HTTP 与路由" },
+				{ path: "guide/concepts/validate", label: "输入校验与 JSON" },
 				{ path: "guide/concepts/errors", label: "错误模型" },
 				{ path: "guide/concepts/observability", label: "可观测性" }
 			]
@@ -40,7 +41,8 @@
 				{ path: "guide/concepts/database", label: "数据库" },
 				{ path: "guide/concepts/cache", label: "缓存模式" },
 				{ path: "guide/concepts/messaging", label: "Kafka 消息" },
-				{ path: "guide/concepts/rpc", label: "gRPC 与 rpcx" }
+				{ path: "guide/concepts/rpc", label: "gRPC 与 rpcx" },
+				{ path: "guide/concepts/httpclient", label: "HTTP 客户端" }
 			]
 		},
 		{
@@ -50,6 +52,9 @@
 				{ path: "guide/concepts/security", label: "认证与安全" },
 				{ path: "guide/concepts/governance", label: "开关与审计" },
 				{ path: "guide/concepts/scheduling", label: "定时任务" },
+				{ path: "guide/concepts/task-event", label: "并发任务与事件" },
+				{ path: "guide/concepts/queue", label: "任务队列" },
+				{ path: "guide/concepts/workflow", label: "持久化工作流" },
 				{ path: "guide/concepts/llm", label: "LLM 客户端" }
 			]
 		},
@@ -57,6 +62,7 @@
 			title: "测试与参考",
 			items: [
 				{ path: "guide/concepts/testing", label: "离线测试" },
+				{ path: "guide/concepts/utilities", label: "基础工具集" },
 				{ path: "guide/reference/packages", label: "pkg/core 速查" },
 				{ path: "guide/reference/layout", label: "目录与约定" },
 				{ path: "guide/reference/commands", label: "命令与部署" },
@@ -70,6 +76,8 @@
 		{ id: "config", label: "配置" },
 		{ id: "nacos", label: "Nacos 配置中心" },
 		{ id: "errors", label: "错误模型" },
+		{ id: "clock", label: "可控时钟" },
+		{ id: "validate", label: "输入校验" },
 		{ id: "http", label: "HTTP 与路由" },
 		{ id: "lifecycle", label: "生命周期与热更" },
 		{ id: "observability", label: "可观测性" },
@@ -82,7 +90,11 @@
 		{ id: "rpcx", label: "rpcx" },
 		{ id: "resilience", label: "稳定性防护" },
 		{ id: "auth", label: "认证授权" },
+		{ id: "task", label: "并发任务" },
+		{ id: "event", label: "领域事件" },
 		{ id: "cron", label: "定时任务" },
+		{ id: "queue", label: "任务队列" },
+		{ id: "workflow", label: "持久化工作流" },
 		{ id: "feature", label: "功能开关" },
 		{ id: "audit", label: "审计日志" },
 		{ id: "llm", label: "LLM 客户端" }

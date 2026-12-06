@@ -1,7 +1,7 @@
 # grpc — gRPC 服务与客户端
 
-`pkg/core/grpcx` 管 gRPC 的**生命周期**：服务端由 `verticle.Run` 按 `grpc:` 段创建并
-优雅关停，客户端在 `Setup` 里用 `env.GRPCClient` 拨号并自动注册关闭。
+`pkg/core/grpcx` 管 gRPC 的**生命周期**：通过 `verticle.With(grpcx.Module())` 挂载，服务端由 `verticle.Run` 按 `grpc:` 段创建并
+优雅关停，客户端在 `Setup` 里用 `grpcx.DialEnv` 拨号并自动注册关闭。
 
 ## 运行
 
@@ -18,7 +18,7 @@ go test ./examples/grpc        # 进程内起 server + dial，离线可跑
 ## 服务端
 
 ```go
-// 1) 实现 verticle.GRPCRegistrar：注册生成的 service
+// 1) 实现 grpcx.Registrar：注册生成的 service
 func (s *Service) RegisterGRPC(g *grpc.Server) {
     pb.RegisterGreeterServer(g, s)
     // 健康服务与 reflection 不用自己注册：grpcx 按配置提供（见下）
@@ -29,7 +29,7 @@ func (s *Service) Say(ctx context.Context, req *pb.SayRequest) (*pb.SayReply, er
 ```
 
 `grpc:` 段配了地址才会创建 server；没配就不起 gRPC，HTTP 照常工作。服务实现了
-`GRPCRegistrar` 才监听端口——只配地址没实现接口会告警且不监听。
+`grpcx.Registrar` 才监听端口——只配地址没实现接口会告警且不监听。
 
 ### 健康检查与 reflection（grpcx 内置）
 
@@ -50,7 +50,7 @@ grpc:
 
 ```go
 func (s *Service) Setup(ctx context.Context, env *verticle.Env) error {
-    conn, err := env.GRPCClient(ctx, "user-svc:9090")   // host:port 或 K8s Service DNS
+    conn, err := grpcx.DialEnv(ctx, env, "user-svc:9090")   // host:port 或 K8s Service DNS
     if err != nil {
         return err        // fail-fast：启动就暴露依赖不可达
     }
@@ -59,11 +59,11 @@ func (s *Service) Setup(ctx context.Context, env *verticle.Env) error {
 }
 ```
 
-- **fail-fast**：`env.GRPCClient` 会在 `grpc.dial_timeout`（默认 3s）内确认连接 READY，
+- **fail-fast**：`grpcx.DialEnv` 会在 `grpc.dial_timeout`（默认 3s）内确认连接 READY，
   连不上就返回错误，服务启动失败。别把"依赖没起来"拖到第一个请求。
-- **连接由框架关**：`env.GRPCClient` 内部 `AddCloser(conn.Close)`，你不需要手动关。
+- **连接由框架关**：`grpcx.DialEnv` 内部 `AddCloser(conn.Close)`，你不需要手动关。
 - **明文传输**：集群内默认 insecure（靠 VPC / mTLS-less mesh）。要对端 TLS 就自己
-  传 `grpc.WithTransportCredentials(...)`，`env.GRPCClient` 支持可选 option。
+  传 `grpc.WithTransportCredentials(...)`，`grpcx.DialEnv` 支持可选 option。
 
 ## 没有注册中心
 

@@ -30,7 +30,7 @@ db:
   slow_threshold: 250ms
 ```
 
-删掉 `db:` 段即禁用（`env.DB()` 返回 `ok=false`；业务需要 DB 时用 `env.RequireDB()`，未配置则启动失败；sqlite 也无需外部服务，可直接 `driver: sqlite` + `dsn: file:matex.db` 跑起来）。
+删掉 `db:` 段即禁用（`db.From(env)` 返回 `ok=false`；业务需要 DB 时用 `db.Require(env)`，未配置则启动失败；`cmd/<service>/main.go` 需挂载 `verticle.With(db.Module())`；sqlite 也无需外部服务，可直接 `driver: sqlite` + `dsn: file:matex.db` 跑起来）。
 
 ### 2. 写迁移 migrations/NNN_<name>.sql
 
@@ -101,7 +101,7 @@ func (d *DAO) ByID(ctx context.Context, q db.Querier, id int64) (*Row, error) {
 `*db.DB` 和 `*db.Tx` 都实现 `db.Querier`，所以同一个方法两处都能用：
 
 ```go
-pool, err := env.RequireDB()                              // 未配 db 段 → 启动失败
+pool, err := db.Require(env)                              // 未配 db 段 → 启动失败
 if err != nil {
 	return err
 }

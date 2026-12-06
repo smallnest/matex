@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>queue — 数据库原生任务队列与批次 — matex</title>
+		<meta name="description" content="examples/queue：基于 pkg/core/db 的持久化作业队列，多进程原子抢占、退避重试、failed_jobs 与批次协调。" />
+		<link rel="stylesheet" href="../assets/site.css" />
+	</head>
+	<body data-page="examples/queue">
+		<a class="skip-link" href="#main">跳到正文</a>
+		<main id="main" class="content prose">
+			<h1>queue — 数据库原生任务队列与批次</h1>
+			<p class="lede">
+				<code>pkg/core/queue</code> 直接基于 <code>*db.DB</code> 提供可靠作业队列：作业经 <code>jsonx.Duration</code> 持久化到 <code>jobs</code> 表，worker 用原子更新抢占（多进程无重复消费），失败按退避重试，耗尽进入 <code>failed_jobs</code>。
+			</p>
+
+			<h2>运行</h2>
+			<p>
+				默认配置使用纯 Go 内存共享 SQLite，完全离线。HTTP 监听 <code>:8090</code>：
+			</p>
+			<pre><code class="language-bash">go run ./examples/queue
+curl -X POST 'localhost:8090/api/v1/reports?orders=5'          # 派发 5 个任务
+curl localhost:8090/api/v1/stats                               # 观察 done / pending 变化
+curl -X POST 'localhost:8090/api/v1/reports?orders=1&amp;fail=1'   # 失败 1 次后退避重试成功
+go test ./examples/queue</code></pre>
+
+			<h2>它演示了什么</h2>
+			<ul>
+				<li><b>类型注册与重放</b>：<code>queue.Register[Report]("Report")</code> 把任务名绑定到 Go 类型，支持 <code>JobOptions()</code> 声明默认重试策略。</li>
+				<li><b>单 SQL 原子抢占</b>：Postgres / SQLite 通过单条 <code>UPDATE ... RETURNING</code> 抢占并写入租约，避免多 worker 重复执行。</li>
+				<li><b>优雅停机保护</b>：worker 因停机被取消时回退当次尝试并重新放回 <code>pending</code>，不白白消耗有限重试次数。</li>
+				<li><b>死信与恢复</b>：超过次数后写入 UUIDv7 字符串主键的 <code>failed_jobs</code>，支持 <code>RetryFailed</code> 并同步恢复批次计数。</li>
+			</ul>
+
+			<h2>核心代码</h2>
+			<pre><code class="language-go">queue.Register[Report]("Report")
+
+s.q = queue.New(d)
+_ = s.q.CreateTables(ctx)
+
+env.Block("worker", func(ctx context.Context) error {
+	return s.q.Work(ctx, queue.WorkerOptions{
+		Queues:      []string{queue.DefaultQueue},
+		Concurrency: s.cfg.WorkerConcurrency,
+		Sleep:       s.cfg.PollInterval,
+	})
+})</code></pre>
+
+			<h2>相关</h2>
+			<ul>
+				<li><a href="../guide/concepts/queue.html">任务队列</a>：批量入队、批次钩子与事务提交后入队。</li>
+				<li><a href="workflow.html">examples/workflow</a>：多步长流程编排。</li>
+				<li><a href="index.html">示例索引</a>：全部 25 个可运行示例。</li>
+			</ul>
+		</main>
+		<script src="../assets/mermaid.min.js" defer></script>
+		<script src="../assets/search-index.js" defer></script>
+		<script src="../assets/site.js" defer></script>
+	</body>
+</html>

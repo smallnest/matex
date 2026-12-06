@@ -28,7 +28,7 @@
     Temperature *float64
     TopP        *float64
     Stop        []string
-    Stream      bool          // 由 ChatStream 设置；Chat 强制关掉
+    Stream      bool          // 由 ChatStream 自动启用；Chat 强制关闭
 }
 
 type Response struct {
@@ -109,11 +109,11 @@ flowchart TD
 
 			<h2>协议是怎么定的</h2>
 			<p>
-				<code>New</code> 在 <code>WithProtocol</code> 为空时按 <code>BaseURL</code> 推断，
-				规则是纯粹的子串匹配：含 <code>anthropic</code> → Anthropic，含
+				<code>New</code> 在 <code>WithProtocol</code> 为空时按 <code>BaseURL</code> 的 <b>hostname</b> 推断
+				（而非路径子串匹配，避免代理路径误判）：含 <code>anthropic</code> → Anthropic，含
 				<code>generativelanguage</code> 或 <code>googleapis</code> → Gemini，含
 				<code>typesafe</code> → Jev，其余一律 <code>ProtocolChat</code>——
-				那是多数网关都会说的标准。
+				那是多数网关都会说的标准。底层 HTTP 请求与连接池复用 <code>pkg/core/httpclient</code>。
 			</p>
 			<div class="callout callout--warn">
 				<span class="callout__label">启发式只认识那几家</span>
@@ -163,22 +163,25 @@ resp, err := c.Chat(ctx, llm.Request{
 
 			<h2>流式</h2>
 			<p>
-				<code>ChatStream</code> 返回一个 canonical 事件的 channel，只在<b>建流</b>失败时
-				返回 error；流中的失败以 <code>EventError</code> 事件到达。
+				<code>ChatStream</code> 返回一个同步、可显式关闭的 <code>*Stream</code>；建流失败时直接返回
+				<code>error</code>，读取期间的错误通过 <code>stream.Err()</code> 统一获取（无后台 goroutine 泄漏风险）。
 			</p>
-			<pre><code class="language-go">ch, err := c.ChatStream(ctx, req)
+			<pre><code class="language-go">stream, err := c.ChatStream(ctx, req)
 if err != nil {
     return err
 }
-defer llm.StopStream(ch)   // 提前退出也要释放连接与 goroutine
-for ev := range ch {
+defer stream.Close()   // 提前退出也要关闭响应体并释放连接
+for stream.Next() {
+    ev := stream.Event()
     switch ev.Kind {
     case llm.EventText:     // 增量文本，在 ev.Text
     case llm.EventToolCall: // 一次完整的函数调用，在 ev.ToolCall
     case llm.EventUsage:    // 累计 token 数，在 ev.Usage
     case llm.EventDone:     // 流结束，ev.Stop 是归一化的结束原因
-    case llm.EventError:    // 流以失败结束，ev.Err 是原因
     }
+}
+if err := stream.Err(); err != nil {
+    return err
 }</code></pre>
 			<div class="table-wrap">
 				<table>
@@ -190,7 +193,6 @@ for ev := range ch {
 						<tr><td><code>EventToolCall</code></td><td><code>ToolCall</code>：一个完整的函数调用（分片在包内已拼好）</td></tr>
 						<tr><td><code>EventUsage</code></td><td><code>Usage</code>：累计的输入 / 输出 / 总 token</td></tr>
 						<tr><td><code>EventDone</code></td><td><code>Stop</code>：归一化的结束原因</td></tr>
-						<tr><td><code>EventError</code></td><td><code>Err</code>：失败原因</td></tr>
 					</tbody>
 				</table>
 			</div>
@@ -200,9 +202,8 @@ for ev := range ch {
 				慢而持续的流不会被从中间截断，调用方仍可用自己的 deadline 限时。
 			</p>
 			<p>
-				<b><code>StopStream(ch)</code></b> 排空并结束流，让读取 goroutine 在没有消费者时
-				也能退出。它应该紧跟在 <code>ChatStream</code> 之后 <code>defer</code>——
-				一个被遗弃的流不会永久占住连接。
+				<b><code>stream.Close()</code></b> 会关闭底层响应体并排空可复用连接，应该紧跟在
+				<code>ChatStream</code> 之后 <code>defer</code>。
 			</p>
 
 			<h2>重试：只针对"稍后再试"类失败</h2>

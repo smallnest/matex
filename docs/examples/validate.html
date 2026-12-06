@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="zh-CN">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>validate — 类型化请求绑定与校验 — matex</title>
+		<meta name="description" content="examples/validate：validate.Bind 从 JSON 绑定结构体，配合 Rules 与 transform 返回结构化 422。" />
+		<link rel="stylesheet" href="../assets/site.css" />
+	</head>
+	<body data-page="examples/validate">
+		<a class="skip-link" href="#main">跳到正文</a>
+		<main id="main" class="content prose">
+			<h1>validate — 类型化请求绑定与校验</h1>
+			<p class="lede">
+				<code>pkg/core/validate</code> 把请求解码、字段预处理（<code>transform</code>）与类型安全的校验规则统一到一处：合法数据直接进业务，非法输入统一返回 <code>422</code> 与分字段错误。
+			</p>
+
+			<h2>运行</h2>
+			<p>纯库与内存 HTTP 演示，无需配置文件与外部依赖：</p>
+			<pre><code class="language-bash">go run ./examples/validate
+go test ./examples/validate</code></pre>
+
+			<h2>它演示了什么</h2>
+			<ul>
+				<li><b>字段预处理</b>：<code>transform:"lowercase"</code> 在校验前先把邮箱转成小写。</li>
+				<li><b>声明式规则绑定</b>：<code>Rules()</code> 配合 <code>FieldOf(&amp;f.Email, validate.Required, validate.Email)</code>。</li>
+				<li><b>一次绑定 + 校验</b>：<code>validate.Bind[NewUser](r)</code> 自动返回 422 及分字段错误信息。</li>
+				<li><b>HTTP 之外同样可用</b>：后台作业或命令行可直接调 <code>validate.Validate(ctx, &amp;user)</code>。</li>
+			</ul>
+
+			<h2>核心代码</h2>
+			<pre><code class="language-go">type NewUser struct {
+	Name  string  `json:"name"`
+	Email string  `json:"email" transform:"lowercase"`
+	Age   int     `json:"age"`
+	Bio   *string `json:"bio"`
+}
+
+func (f *NewUser) Rules() validate.Rules {
+	return validate.For(f,
+		validate.FieldOf(&amp;f.Name, validate.Required, validate.Max(64)),
+		validate.FieldOf(&amp;f.Email, validate.Required, validate.Email),
+		validate.FieldOf(&amp;f.Age, validate.Required, validate.Min(18), validate.Max(120)),
+		validate.FieldOf(&amp;f.Bio, validate.Max(500)),
+	)
+}
+
+srv.Handle("POST", "/api/v1/users", func(_ context.Context, r *http.Request) (any, error) {
+	in, err := validate.Bind[NewUser](r)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"name": in.Name, "email": in.Email, "age": in.Age}, nil
+})</code></pre>
+
+			<h2>相关</h2>
+			<ul>
+				<li><a href="../guide/concepts/validate.html">输入校验与 JSON</a>：<code>typePlan</code> 缓存、<code>Sometimes[T]</code> 与 <code>Query[T]</code>。</li>
+				<li><a href="index.html">示例索引</a>：全部 25 个可运行示例。</li>
+			</ul>
+		</main>
+		<script src="../assets/mermaid.min.js" defer></script>
+		<script src="../assets/search-index.js" defer></script>
+		<script src="../assets/site.js" defer></script>
+	</body>
+</html>

@@ -70,15 +70,16 @@ func (d *DAO) ByID(ctx context.Context, id int64) (*Row, error) {
 ### 2. 在 `internal/app/service.go` 里装配
 
 ```go
-// 逗号-ok 取基础设施；需要它时用 env.RequireDB() / env.RequireKafka() 让启动失败。
+// 逗号-ok 取基础设施；需要它时用 db.Require(env) / kafka.Require(env) 让启动失败。
+// 注意在 cmd/<service>/main.go 里已挂载对应 verticle.With(db.Module(), redis.Module(), ...)。
 deps := <name>.Deps{}
-if db, ok := env.DB(); ok {
-	deps.DB = db
+if d, ok := db.From(env); ok {
+	deps.DB = d
 }
-if rc, ok := env.Redis(); ok {
+if rc, ok := redis.From(env); ok {
 	deps.Redis = rc
 }
-if p, ok := env.Kafka(); ok {
+if p, ok := kafka.From(env); ok {
 	deps.Producer = p
 }
 s.<name> = <name>.New(deps)

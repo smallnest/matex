@@ -27,14 +27,15 @@ p.Send(ctx, topic, key, value)             // fire-and-forget；失败只记日�
 err = p.SendJSON(ctx, topic, key, obj)     // 同步 + JSON
 ```
 
-`verticle.Run` 按 `kafka:` 段创建**一个**生产者给你复用（`p, ok := env.Kafka()`；
-需要它时用 `env.RequireKafka()`），不需要自己 new，也不需要自己 Close。
+`verticle.Run`（挂载 `kafka.Module()`）按 `kafka:` 段创建**一个**生产者给你复用（`p, ok := kafka.From(env)`；
+需要它时用 `kafka.Require(env)`），不需要自己 new，也不需要自己 Close。
 
 ## 消费者
 
 ```go
+kcfg, _ := kafka.ConfigFrom(env)
 env.Block("consumer", func(ctx context.Context) error {
-    return kafka.RunConsumer(ctx, env.KafkaCfg, group, []string{topic},
+    return kafka.RunConsumer(ctx, kcfg, group, []string{topic},
         func(ctx context.Context, m *kafka.Message) error {
             // 返回 error 只记日志；本批照样提交（at-least-once）
             return handle(ctx, m)

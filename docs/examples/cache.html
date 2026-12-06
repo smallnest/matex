@@ -31,7 +31,7 @@
 go run ./examples/cache       # 等价于 make example NAME=cache</code></pre>
 			<div class="callout callout--note">
 				<span class="callout__label">删掉 redis 段也能跑</span>
-				<code>Setup</code> 用 <code>env.Redis()</code> 逗号-ok 取，取不到就让
+				<code>Setup</code> 用 <code>redis.From(env)</code> 逗号-ok 取，取不到就让
 				<code>s.redis</code> 保持 nil。<code>GetOrLoad</code> 遇到 nil client 直接回源、
 				不缓存，<b>调用点不用写 <code>if client != nil</code></b>。
 			</div>

@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>task — 并发任务与受管后台工作 — matex</title>
+		<meta name="description" content="examples/task：task.Run 把多路独立查询耗时压成最慢一路，task.Background 由 verticle 在停机时统一排空。" />
+		<link rel="stylesheet" href="../assets/site.css" />
+	</head>
+	<body data-page="examples/task">
+		<a class="skip-link" href="#main">跳到正文</a>
+		<main id="main" class="content prose">
+			<h1>task — 并发任务与受管后台工作</h1>
+			<p class="lede">
+				<code>pkg/core/task</code> 把 handler 里"几路互不依赖的查询"并发收口：响应只等最慢的一路而非累加；每个子任务继承请求 <code>ctx</code>（trace、deadline 与取消原因），且 panic 会被安全转成 error。
+			</p>
+
+			<h2>运行</h2>
+			<p>
+				完全离线。HTTP 默认监听 <code>:8087</code>，配置文件是目录里的 <code>config.yaml</code>。
+			</p>
+			<pre><code class="language-bash">go run ./examples/task
+time curl -s localhost:8087/api/v1/dashboard               # ~80ms：三路并发
+time curl -s localhost:8087/api/v1/dashboard/sequential    # ~240ms：串行对比
+curl -s -X POST "localhost:8087/api/v1/login?user=alice"   # 异步审计，响应不等待
+go test ./examples/task</code></pre>
+
+			<h2>它演示了什么</h2>
+			<ul>
+				<li><b>并发扇出与首错取消</b>：<code>task.Run(ctx, fns...)</code> 等待全部成功，任一失败立刻取消同组其它任务。</li>
+				<li><b>受管后台工作</b>：<code>task.Background(ctx, fn)</code> 脱离请求超时但受停机 <code>Drainer</code> 追踪，服务优雅退出时自动排空。</li>
+				<li><b>动态批处理与限并发</b>：还提供 <code>Group</code> / <code>Map</code> / <code>Each</code> / <code>First</code> / <code>Timeout</code> 等原语。</li>
+			</ul>
+
+			<h2>核心代码</h2>
+			<pre><code class="language-go">err := task.Run(ctx,
+	func(ctx context.Context) (err error) { out.Users, err = countUsers(ctx); return },
+	func(ctx context.Context) (err error) { out.Orders, err = countOrders(ctx); return },
+	func(ctx context.Context) (err error) { out.Team, err = countTeam(ctx); return },
+)
+
+// 慢写入不卡请求，停机时 verticle 自动等待它完成
+task.Background(ctx, func(ctx context.Context) error {
+	return a.flushRemoteAudit(ctx, who)
+})</code></pre>
+
+			<h2>相关</h2>
+			<ul>
+				<li><a href="../guide/concepts/task-event.html">并发任务与领域事件</a>：结构化并发原语与 <code>Background</code> 排空机制。</li>
+				<li><a href="index.html">示例索引</a>：全部 25 个可运行示例。</li>
+			</ul>
+		</main>
+		<script src="../assets/mermaid.min.js" defer></script>
+		<script src="../assets/search-index.js" defer></script>
+		<script src="../assets/site.js" defer></script>
+	</body>
+</html>

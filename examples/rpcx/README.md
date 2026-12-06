@@ -29,7 +29,7 @@ func (g *Greeter) Greet(ctx context.Context, args *GreetArgs, reply *GreetReply)
     return nil
 }
 
-// 实现 verticle.RPCXRegistrar
+// 实现 rpcx.Registrar
 func (s *Service) RegisterRPCX(srv *rpcxserver.Server) error {
     return srv.RegisterName("Greeter", &Greeter{}, "")   // 注册名 = 客户端的 servicePath
 }
@@ -42,7 +42,7 @@ func (s *Service) RegisterRPCX(srv *rpcxserver.Server) error {
 ## 客户端
 
 ```go
-c, err := env.RPCXClient("Greeter", "user-svc:8972")   // 或 "quic@user-svc:8972"
+c, err := rpcx.PeerClientEnv(env, "Greeter", "user-svc:8972")   // 或 "quic@user-svc:8972"
 if err != nil { return err }
 s.client = c
 
@@ -51,10 +51,10 @@ var reply GreetReply
 err = s.client.Call(ctx, "Greet", &GreetArgs{Name: "world"}, &reply)
 ```
 
-- **懒连接**：和 gRPC 不同，`RPCXClient` 不在 Setup 时探测连通性，第一次 `Call` 才拨号
+- **懒连接**：和 gRPC 不同，`PeerClientEnv` 不在 Setup 时探测连通性，第一次 `Call` 才拨号
   （所以 target 填自己也能跑通）。想在启动时就校验依赖，得自己 `Call` 一个 ping 方法。
 - 策略固定为 `Failtry + RandomSelect`（单点重试 + 随机选节点）。
-- 需要 etcd/consul 注册中心、多服务发现时用 `env.RPCXClientWith(servicePath, discovery)`。
+- 需要 etcd/consul 注册中心、多服务发现时用 `rpcx.ClientWithEnv(env, servicePath, discovery)`。
 
 ## 错误处理
 

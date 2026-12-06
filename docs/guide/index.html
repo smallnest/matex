@@ -58,6 +58,10 @@
 					<span class="card__title">HTTP 与路由</span>
 					<span class="card__desc">handler 约定、响应封套、中间件两个槽、默认安全头与 CORS。</span>
 				</a>
+				<a class="card" href="concepts/validate.html">
+					<span class="card__title">输入校验与 JSON</span>
+					<span class="card__desc"><code>typePlan</code> 缓存、<code>Bind</code>/<code>Query</code>/<code>Validate</code> 与 Go 1.27 <code>jsonx</code>。</span>
+				</a>
 				<a class="card" href="concepts/errors.html">
 					<span class="card__title">错误模型</span>
 					<span class="card__desc"><code>errs.Kind</code> → HTTP 状态、业务 code、Wrap 不泄露内部细节。</span>
@@ -86,6 +90,10 @@
 					<span class="card__title">gRPC 与 rpcx</span>
 					<span class="card__desc">注册接口、内置健康服务、reflection、追踪自动传播。</span>
 				</a>
+				<a class="card" href="concepts/httpclient.html">
+					<span class="card__title">HTTP 客户端</span>
+					<span class="card__desc">池化 HTTP/2、链式构造、可重播退避重试与流式响应。</span>
+				</a>
 			</div>
 
 			<h2>生产治理</h2>
@@ -96,7 +104,7 @@
 				</a>
 				<a class="card" href="concepts/security.html">
 					<span class="card__title">认证与安全</span>
-					<span class="card__desc">HMAC/JWKS 验签、分级授权、默认安全响应头与 CORS 策略。</span>
+					<span class="card__desc">HMAC/JWKS 验签、<code>Policy</code> 授权、安全响应头与 CORS 策略。</span>
 				</a>
 				<a class="card" href="concepts/governance.html">
 					<span class="card__title">开关与审计</span>
@@ -106,9 +114,21 @@
 					<span class="card__title">定时任务</span>
 					<span class="card__desc">固定周期 / cron 表达式 / 一次性，多副本下的 redis 选主。</span>
 				</a>
+				<a class="card" href="concepts/task-event.html">
+					<span class="card__title">并发任务与事件</span>
+					<span class="card__desc"><code>task</code> 并发查询/后台排空与 <code>event</code> 事务感知总线。</span>
+				</a>
+				<a class="card" href="concepts/queue.html">
+					<span class="card__title">任务队列</span>
+					<span class="card__desc">DB 原生作业队列：批量入队、单 SQL 抢占、退避重试与批次回调。</span>
+				</a>
+				<a class="card" href="concepts/workflow.html">
+					<span class="card__title">持久化工作流</span>
+					<span class="card__desc">确定性步骤重放、<code>Sleep</code>/<code>Wait</code>、租约取消与分批清理。</span>
+				</a>
 				<a class="card" href="concepts/llm.html">
 					<span class="card__title">LLM 客户端</span>
-					<span class="card__desc">四种协议互转、流式事件、可选重试、Jev 决策问答。</span>
+					<span class="card__desc">四种协议互转、同步 <code>*Stream</code>、可选重试、Jev 决策问答。</span>
 				</a>
 			</div>
 
@@ -116,11 +136,15 @@
 			<div class="cards">
 				<a class="card" href="concepts/testing.html">
 					<span class="card__title">离线测试</span>
-					<span class="card__desc">dbtest / redistest / kfake / 进程内 gRPC·rpcx：不装 Docker 也能跑全量。</span>
+					<span class="card__desc">dbtest / redistest / clock / kfake / 进程内 gRPC·rpcx：不装 Docker 也能跑全量。</span>
+				</a>
+				<a class="card" href="concepts/utilities.html">
+					<span class="card__title">基础工具集</span>
+					<span class="card__desc"><code>id</code>（UUIDv7/ULID）、<code>clock</code>、<code>once</code>、<code>lottery</code> 与 <code>pagination</code>。</span>
 				</a>
 				<a class="card" href="reference/packages.html">
 					<span class="card__title">pkg/core 速查</span>
-					<span class="card__desc">26 个包的一页表：用途、是否 opt-in、关键 API。</span>
+					<span class="card__desc">37 个包的一页表：用途、是否 opt-in、关键 API。</span>
 				</a>
 				<a class="card" href="reference/layout.html">
 					<span class="card__title">目录与约定</span>
@@ -136,7 +160,7 @@
 				</a>
 				<a class="card" href="../examples/index.html">
 					<span class="card__title">示例索引</span>
-					<span class="card__desc">20 个可离线运行的示例，每个都有测试。</span>
+					<span class="card__desc">25 个可离线运行的示例，每个都有测试。</span>
 				</a>
 			</div>
 

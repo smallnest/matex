@@ -176,6 +176,23 @@ cl.Call(ctx, "Greet", &amp;GreetArgs{Name: "world"}, &amp;reply)</code></pre>
 				<code>srv.RPCX().Address()</code> 直到非 nil。
 			</p>
 
+			<h2>可控时钟：clock.WithFake</h2>
+			<p>
+				涉及"24 小时过期""延迟调度""租约超时"的逻辑不能在测试里 <code>time.Sleep</code>。
+				业务统一通过 <code>clock.Now(ctx)</code> 读取当前时间（未挂时钟时直接返回 <code>time.Now()</code>），
+				测试注入 <code>clock.Fake</code>，用 <code>Advance</code> / <code>Travel</code> 在微秒内快进任意时长，也可以随时 <code>Freeze()</code> / <code>Unfreeze()</code>：
+			</p>
+			<pre><code class="language-go">fake := clock.NewFake(time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC))
+ctx := clock.WithFake(t.Context(), fake)
+
+if session.Expired(ctx) {
+    t.Fatal("fresh session should not expire")
+}
+fake.Advance(25 * time.Hour) // Travel 同义，瞬间跨越 25 小时
+if !session.Expired(ctx) {
+    t.Fatal("session should expire after TTL")
+}</code></pre>
+
 			<h2>CI 门禁</h2>
 			<p>
 				因为四个基座都在进程内，<code>make ci</code> 就能在没有 Docker 的环境里真正验证<b>每一个
@@ -216,6 +233,7 @@ flowchart TD
 			<h2>相关示例</h2>
 			<ul>
 				<li><a href="../../examples/database.html">examples/database</a>：<code>dbtest.Start</code> + 断言 DAO 行为。</li>
+				<li><a href="../../examples/clock.html">examples/clock</a>：<code>clock.WithFake</code> 离线推进时间断言过期逻辑。</li>
 				<li><a href="../../examples/cache.html">examples/cache</a>：<code>redistest.Start</code> + 并发 miss 合并的断言。</li>
 				<li><a href="../../examples/kafka.html">examples/kafka</a>：<code>kfake</code> 进程内 broker。</li>
 				<li><a href="../../examples/grpc.html">examples/grpc</a>、<a href="../../examples/rpcx.html">examples/rpcx</a>：进程内 server + 真 client。</li>

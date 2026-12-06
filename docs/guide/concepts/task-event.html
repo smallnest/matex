@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="zh-CN">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>并发任务与领域事件 — matex</title>
+		<meta
+			name="description"
+			content="pkg/core/task 与 pkg/core/event：结构化并发查询、停机排空的后台工作、无锁快照事件总线与事务提交后派发。"
+		/>
+		<link rel="stylesheet" href="../../assets/site.css" />
+	</head>
+	<body data-page="guide/concepts/task-event">
+		<a class="skip-link" href="#main">跳到正文</a>
+		<main id="main" class="content prose">
+			<h1>并发任务与领域事件</h1>
+			<p class="lede">
+				业务需要同时拉取多路数据、或在下完单后解耦写审计和发收据时，<code>pkg/core/task</code> 与 <code>pkg/core/event</code> 把 goroutine 的取消传递、panic 捕获、停机排空与数据库事务边界一次收口。
+			</p>
+
+			<h2>task：结构化并发</h2>
+			<p>
+				不要在 handler 里裸写 <code>go func()</code>。<code>task</code> 下发给每个子 goroutine 的都是调用方派生的 <code>ctx</code>（保留 trace id 与 deadline），且所有 panic 都会被安全捕获并附带堆栈转为 <code>*task.PanicError</code>：
+			</p>
+			<div class="table-wrap">
+				<table>
+					<thead>
+						<tr>
+							<th>原语</th>
+							<th>用途与语义</th>
+						</tr>
+					</thead>
+					<tbody>
+						<tr><td><code>task.Run(ctx, fns...)</code></td><td>并发执行全部函数；首个错误立即取消同组其余任务并返回错误</td></tr>
+						<tr><td><code>task.Both(ctx, f1, f2)</code></td><td>并发运行两个带不同返回值类型的调用</td></tr>
+						<tr><td><code>task.First(ctx, fns...)</code></td><td>竞速：返回最先成功的结果并取消其余（全失败则保留最终错误）</td></tr>
+						<tr><td><code>task.Timeout(ctx, d, fn)</code></td><td>给单段逻辑加超时限时（区分父级取消与自身超时）</td></tr>
+						<tr><td><code>task.Go(ctx, fn)</code> → <code>Wait()</code></td><td>先异步起跑、稍后在控制流里收集结果</td></tr>
+						<tr><td><code>task.Group</code> / <code>Map</code> / <code>Each</code></td><td>支持 <code>SetLimit(n)</code> 限制并发度的动态任务集；排队期间响应取消并传播 <code>context.Cause</code></td></tr>
+						<tr><td><code>task.Sleep(ctx, d)</code></td><td>可被取消打断的安全休眠</td></tr>
+						<tr><td><code>task.Background(ctx, fn)</code></td><td>脱离请求生命周期的后台任务（保留值但去掉请求取消），注册进全局 <code>Drainer</code> 由 <code>verticle.Run</code> 停机时排空</td></tr>
+					</tbody>
+				</table>
+			</div>
+			<pre><code class="language-go">// 一次并发聚合三路查询（总耗时 ≈ 最慢那路，任一失败立即取消另两路）
+err := task.Run(ctx,
+    func(ctx context.Context) (err error) { out.Users, err = s.countUsers(ctx); return },
+    func(ctx context.Context) (err error) { out.Orders, err = s.countOrders(ctx); return },
+    func(ctx context.Context) (err error) { out.Team, err = s.countTeam(ctx); return },
+)
+
+// 异步写入审计日志：不拖慢接口响应，但停机时框架会等待它跑完
+task.Background(ctx, func(ctx context.Context) error {
+    return s.auditSink.Write(ctx, ev)
+})</code></pre>
+
+			<h2>event：无锁事件总线与事务边界</h2>
+			<p>
+				<code>event.Bus</code> 让业务域之间不互相 import：handler 在操作成功后只 <code>Dispatch</code> 一个值事件（<code>OrderPlaced</code>），统计、发信与审计各自订阅即可。
+			</p>
+			<ul>
+				<li><b>热路径零分配</b>：内部维护 <code>atomic.Pointer</code> 不可变快照与 <code>sync.Map</code> 按类型缓存匹配的监听器切片（基准实测 <code>21.89 ns/op</code>、<code>0 allocs/op</code>）。</li>
+				<li><b>三种订阅形态</b>：默认同步（按订阅顺序执行，返回 error 即中止后续同步监听器）；传 <code>event.Async()</code> 转交后台 <code>Drainer</code> 异步执行；按接口类型（如 <code>Auditable</code>）订阅则匹配所有实现该接口的事件。</li>
+				<li><b>nil 安全与 panic 收口</b>：传 nil 或 typed-nil 事件安全返回 nil；监听器发生 panic 会被截获转为 error。</li>
+			</ul>
+			<pre><code class="language-go">bus := event.New()
+bus.On(s.stats.record)                 // 同步监听器：在 Dispatch 返回前完成
+bus.On(s.sendReceipt, event.Async())   // 异步监听器：出错记日志，不阻塞主链路
+bus.On(s.audit)                        // 按接口订阅：收到所有实现了 Auditable 的事件
+
+// 若 ctx 位于 db.WithTx 内，Dispatch 自动延迟到事务 COMMIT 之后才跑，ROLLBACK 自动丢弃。
+err := d.WithTx(ctx, func(ctx context.Context, tx *db.Tx) error {
+    if err := s.orderDAO.Insert(ctx, tx, order); err != nil {
+        return err
+    }
+    return bus.Dispatch(ctx, OrderPlaced{ID: order.ID, Total: order.Total})
+})</code></pre>
+			<figure class="mermaid-figure">
+				<pre class="mermaid">
+flowchart LR
+    D["bus.Dispatch(ctx, OrderPlaced)"] --> TX{"db.InTx(ctx)?"}
+    TX -->|是| AC["挂入 db.AfterCommit"]
+    AC -->|事务 COMMIT| SYNC["同步监听器&lt;br/&gt;按顺序执行"]
+    AC -->|事务 ROLLBACK| DROP["自动丢弃"]
+    TX -->|否| SYNC
+    SYNC --> ASYNC["event.Async() 监听器&lt;br/&gt;入后台 Drainer 异步执行"]
+    classDef bus fill:#fdf6f0,stroke:#c8641f,color:#2b2722
+    class D,AC,SYNC bus
+				</pre>
+				<figcaption>
+					事务内的 <code>Dispatch</code> 天然遵循 outbox 时机：数据库未提交前监听器看不到也不会误发任何消息。
+				</figcaption>
+			</figure>
+
+			<h2>相关示例</h2>
+			<ul>
+				<li><a href="../../examples/task.html">examples/task</a>：并发聚合看板 vs 串行对比，以及 <code>task.Background</code> 后台审计。</li>
+				<li><a href="../../examples/event.html">examples/event</a>：同步统计、异步收据与接口订阅实战。</li>
+				<li><a href="queue.html">任务队列</a>：当事件绝对不能随进程崩溃丢失时，升级到数据库持久化任务队列。</li>
+			</ul>
+		</main>
+		<script src="../../assets/mermaid.min.js" defer></script>
+		<script src="../../assets/search-index.js" defer></script>
+		<script src="../../assets/site.js" defer></script>
+	</body>
+</html>

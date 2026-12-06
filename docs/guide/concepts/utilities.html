@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>基础工具集 — matex</title>
+		<meta
+			name="description"
+			content="pkg/core/id、clock、once、lottery 与 pagination：单调 UUIDv7/ULID、可控上下文时钟、作用域去重、概率抽签与游标分页。"
+		/>
+		<link rel="stylesheet" href="../../assets/site.css" />
+	</head>
+	<body data-page="guide/concepts/utilities">
+		<a class="skip-link" href="#main">跳到正文</a>
+		<main id="main" class="content prose">
+			<h1>基础工具集</h1>
+			<p class="lede">
+				五个零额外三方重依赖、各自单一职责的微工具包：统一 ID 生成、时间注入、作用域单次执行、概率抽签与分页契约，避免每个业务域各自发明一轮助手函数。
+			</p>
+
+			<h2>1. id：并发单调有序 ID（UUIDv7 / ULID）</h2>
+			<p>
+				数据库主键、队列作业 ID 与工作流运行 ID 统一由 <code>pkg/core/id</code> 生成。<code>New</code> 与 <code>NewCompact</code> 内部使用带单调自增序列的 UUIDv7，并发高吞吐下也能保证严格按时间升序（对 B-Tree 索引插入极其友好）：
+			</p>
+			<ul>
+				<li><code>id.New()</code> → 标准 36 位带连字符 UUIDv7；<code>id.NewCompact()</code> / <code>id.NewCompactAt(t)</code> → 32 位全小写 hex（无连字符，省索引空间）。</li>
+				<li><code>id.ULID()</code> → 26 位 Crockford Base32 编码单调 ULID。</li>
+				<li><code>id.ParseUUID(s)</code> / <code>id.ParseULID(s)</code> 校验并归一化；<code>id.Time(s)</code> 从 ID 提取毫秒时间戳；<code>id.Random(n)</code> 生成安全随机字节。</li>
+			</ul>
+
+			<h2>2. clock：上下文时间源</h2>
+			<p>
+				需要判断过期或记录业务时间时统一调用 <code>clock.Now(ctx)</code>（未注入时钟时直接返回真实 <code>time.Now()</code>）。测试通过 <code>clock.WithFake(ctx, clock.NewFake(t))</code> 绑定假时钟，用 <code>Advance(d)</code> / <code>Travel(d)</code> / <code>Freeze()</code> / <code>Unfreeze()</code> 瞬间跨越几小时或几天（详见 <a href="../../examples/clock.html">examples/clock</a>）。
+			</p>
+
+			<h2>3. once：作用域单次执行</h2>
+			<p>
+				<code>pkg/core/once</code> 让同一个请求作用域（<code>once.WithScope(ctx)</code>）内被多个模块重复调用的昂贵加载函数只真正跑一次（例如鉴权中间件、业务 service 与审计钩子都要查同一个租户配置）：
+			</p>
+			<pre><code class="language-go">// 1. 入口处挂上作用域（例如 HTTP 中间件里）
+ctx = once.WithScope(ctx)
+
+// 2. 包装无参或按 key 的函数（支持泛型类型安全返回）
+loadTenant := once.OnceFor(func(ctx context.Context, tenantID string) (*Tenant, error) {
+    return dao.FindTenant(ctx, tenantID)
+})
+
+// 同作用域内多次/并发调用只命中一次 DB（基准实测缓存命中 30.99 ns/op, 0 allocs）；
+// 若首个调用方的 ctx 中途取消，等待中的后续调用方会自动接力重试而非连坐失败。
+t1, err := loadTenant(ctx, "acme")</code></pre>
+
+			<h2>4. lottery：概率与百分比抽签</h2>
+			<p>
+				用于灰度按比例采样、AB 试验或降级抽样：
+			</p>
+			<pre><code class="language-go">if lottery.Odds(1, 1000).Win() { /* 严格千分之一概率 */ }
+if lottery.Percent(2.5).Win()   { /* 精确浮点百分比（0~100），极值 0/100 严格必败/必中 */ }</code></pre>
+
+			<h2>5. pagination：偏移与游标分页</h2>
+			<p>
+				统一两种常见分页契约，防止调用方传非法负页码或无限大 <code>per_page</code>/超长游标打穿数据库：
+			</p>
+			<ul>
+				<li><b>偏移分页</b>：<code>p := pagination.FromRequest(r)</code>（自动钳制 <code>Page &gt;= 1</code>、默认每页条数与上限），再用 <code>p.Limit()</code> / <code>p.Offset()</code> 查库后通过 <code>pagination.New(items, total, p)</code> 返回统一 <code>Page[T]</code>。</li>
+				<li><b>游标分页（深翻页推荐）</b>：<code>pagination.EncodeCursor(createdAt, id)</code> / <code>pagination.DecodeCursor(cursor, &amp;ts, &amp;lastID)</code>，硬性限制最大 4 KiB base64 游标，配合 <code>pagination.NewCursor(items, next)</code> 输出 <code>Cursor[T]</code>。</li>
+			</ul>
+
+			<h2>相关示例与参考</h2>
+			<ul>
+				<li><a href="../../examples/clock.html">examples/clock</a>：<code>clock.Now</code> 与假时钟测试。</li>
+				<li><a href="testing.html">离线测试</a>：把时间与数据库全部变得可离线测试。</li>
+				<li><a href="../reference/packages.html">pkg/core 速查</a>：全仓库 37 个核心包总表。</li>
+			</ul>
+		</main>
+		<script src="../../assets/mermaid.min.js" defer></script>
+		<script src="../../assets/search-index.js" defer></script>
+		<script src="../../assets/site.js" defer></script>
+	</body>
+</html>

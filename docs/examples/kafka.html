@@ -31,8 +31,8 @@
 go run ./examples/kafka       # 等价于 make example NAME=kafka</code></pre>
 			<div class="callout callout--note">
 				<span class="callout__label">生产者由框架建，你只借用</span>
-				<code>verticle.Run</code> 按 <code>kafka:</code> 段创建<b>一个</b>生产者并复用
-				（<code>p, ok := env.Kafka()</code>；一定要有就用 <code>env.RequireKafka()</code>），
+				<code>verticle.Run</code> 挂载 <code>kafka.Module()</code> 后按 <code>kafka:</code> 段创建<b>一个</b>生产者并复用
+				（<code>p, ok := kafka.From(env)</code>；一定要有就用 <code>kafka.Require(env)</code>），
 				不需要自己 <code>NewProducer</code>，也不需要自己 <code>Close</code>。
 			</div>
 

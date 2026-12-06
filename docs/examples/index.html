@@ -6,7 +6,7 @@
 		<title>示例 — matex</title>
 		<meta
 			name="description"
-			content="matex 的 20 个可运行示例：每个能力一个目录，全部离线可跑并带测试。"
+			content="matex 的 25 个可运行示例：每个能力一个目录，全部离线可跑并带测试。"
 		/>
 		<link rel="stylesheet" href="../assets/site.css" />
 	</head>
@@ -50,6 +50,16 @@
 						<tr>
 							<td><a href="errors.html">errors</a></td>
 							<td>错误模型：Kind → 状态码、业务 code、Wrap 不泄露细节</td>
+							<td>无</td>
+						</tr>
+						<tr>
+							<td><a href="clock.html">clock</a></td>
+							<td>可控时钟：<code>clock.Now(ctx)</code> 与测试用 <code>clock.WithFake</code></td>
+							<td>无</td>
+						</tr>
+						<tr>
+							<td><a href="validate.html">validate</a></td>
+							<td>输入校验：<code>typePlan</code> 缓存、<code>Bind</code>/<code>Query</code>/<code>Validate</code>、<code>transform</code></td>
 							<td>无</td>
 						</tr>
 						<tr>
@@ -143,9 +153,29 @@
 							<td>无</td>
 						</tr>
 						<tr>
+							<td><a href="task.html">task</a></td>
+							<td>并发任务：<code>task.Run</code>/<code>Group</code> 并发查询与受管后台任务</td>
+							<td>无</td>
+						</tr>
+						<tr>
+							<td><a href="event.html">event</a></td>
+							<td>领域事件：同步/异步监听器、按接口派发与事务提交后执行</td>
+							<td>无</td>
+						</tr>
+						<tr>
 							<td><a href="cron.html">cron</a></td>
 							<td>固定周期 / cron 表达式 / 一次性任务，多副本选主每槽只跑一次</td>
 							<td>无（选主需 Redis）</td>
+						</tr>
+						<tr>
+							<td><a href="queue.html">queue</a></td>
+							<td>任务队列：DB 持久化、批量入队、退避重试、<code>failed_jobs</code> 与批次协调</td>
+							<td>默认纯 Go SQLite</td>
+						</tr>
+						<tr>
+							<td><a href="workflow.html">workflow</a></td>
+							<td>持久化工作流：步骤确定性重放、失败补偿与租约续期</td>
+							<td>默认纯 Go SQLite</td>
 						</tr>
 						<tr>
 							<td><a href="feature.html">feature</a></td>
@@ -185,7 +215,11 @@
 						<tr><td><code>:8083</code></td><td>cache</td></tr>
 						<tr><td><code>:8084</code></td><td>cron</td></tr>
 						<tr><td><code>:8085</code></td><td>feature</td></tr>
-						<tr><td><code>:8086</code></td><td>audit</td></tr>
+						<tr><td><code>:8086</code></td><td>audit · clock</td></tr>
+						<tr><td><code>:8087</code></td><td>task</td></tr>
+						<tr><td><code>:8088</code></td><td>workflow</td></tr>
+						<tr><td><code>:8089</code></td><td>event</td></tr>
+						<tr><td><code>:8090</code></td><td>queue</td></tr>
 					</tbody>
 				</table>
 			</div>

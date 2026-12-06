@@ -206,7 +206,10 @@ func main() {
     conf := flag.String("conf", "", "config file (default configs/config.yaml or $CONFIG_FILE)")
     flag.Parse()
 
-    if err := verticle.Run(context.Background(), &amp;app.DemoService{}, verticle.WithConf(*conf)); err != nil {
+    if err := verticle.Run(context.Background(), &amp;app.DemoService{},
+        verticle.WithConf(*conf),
+        verticle.With(db.Module(), redis.Module()),
+    ); err != nil {
         fmt.Fprintln(os.Stderr, "fatal:", err)
         os.Exit(1)
     }
@@ -217,9 +220,9 @@ func main() {
 				依赖是否存在是部署事实，删掉配置里那一段即可，代码不用改。
 			</p>
 			<div class="callout callout--tip">
-				<span class="callout__label">"配了才建，没配为 nil"</span>
-				<code>verticle.Run</code> 按配置初始化基础设施：配了 <code>db:</code> 段才有
-				<code>env.DB()</code>，没配就是 nil。一个只有 <code>http:</code> 段的最小配置也能起服务
+				<span class="callout__label">"配了才建，未挂载不存在"</span>
+				<code>verticle.Run</code> 只初始化已挂载且在配置中有对应段的基础设施模块：挂载 <code>db.Module()</code> 并配了 <code>db:</code> 段才有
+				<code>db.From(env)</code>，否则返回 <code>ok=false</code>。一个只有 <code>http:</code> 段的最小配置也能起服务
 				（<code>configs/config.min.yaml</code> 就是），其余依赖随加随用。
 			</div>
 

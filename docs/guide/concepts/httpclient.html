@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>HTTP 客户端 — matex</title>
+		<meta
+			name="description"
+			content="pkg/core/httpclient：复用连接池与 HTTP/2、链式请求构造、凭证跨宿主脱敏、可重播退避重试、熔断集成与流式按行读取。"
+		/>
+		<link rel="stylesheet" href="../../assets/site.css" />
+	</head>
+	<body data-page="guide/concepts/httpclient">
+		<a class="skip-link" href="#main">跳到正文</a>
+		<main id="main" class="content prose">
+			<h1>HTTP 客户端</h1>
+			<p class="lede">
+				<code>pkg/core/httpclient</code> 是 matex 统一的出站 HTTP 客户端（<code>pkg/core/llm</code> 亦建于其上）：默认克隆连接池（HTTP/2 + <code>MaxIdleConnsPerHost=100</code>）、自动传播 W3C <code>traceparent</code>、按幂等方法与 <code>Retry-After</code> 退避重试，并在跨域重定向时自动剥离鉴权头。
+			</p>
+
+			<h2>初始化客户端与派生选项</h2>
+			<pre><code class="language-go">c := httpclient.New(httpclient.Config{
+    BaseURL:   "https://api.partner.example/v1",
+    Timeout:   10 * time.Second,
+    Bearer:    os.Getenv("PARTNER_TOKEN"),
+    Retries:   2,
+    BaseDelay: 100 * time.Millisecond,
+    Breaker:   partnerBreaker, // 可选：接入 pkg/core/breaker 熔断器
+})
+
+// With 派生共享连接池但覆盖超时或头部的轻量副本（并发安全）
+fast := c.With(
+    httpclient.WithTimeout(2*time.Second),
+    httpclient.WithHeader("X-Tenant", "acme"),
+)</code></pre>
+			<div class="table-wrap">
+				<table>
+					<thead>
+						<tr>
+							<th>Config 字段</th>
+							<th>说明</th>
+						</tr>
+					</thead>
+					<tbody>
+						<tr><td><code>BaseURL</code></td><td>上游基础路径；<code>Resolve</code> 保留转义路径（如 <code>%2F</code>）与查询串</td></tr>
+						<tr><td><code>Timeout</code></td><td>单次非流式调用超时；流式分支改用 <code>ResponseHeaderTimeout</code> 约束首包响应头</td></tr>
+						<tr><td><code>Retries</code> / <code>BaseDelay</code></td><td>额外重试次数与初始退避（默认只重试幂等请求及 408/429/5xx/传输错）</td></tr>
+						<tr><td><code>Bearer</code> / <code>BasicAuth</code> / <code>Headers</code></td><td>全局鉴权与默认请求头；跨域或 HTTPS→HTTP 重定向时自动剥离</td></tr>
+						<tr><td><code>Breaker</code> / <code>Transport</code></td><td>可选三态熔断器与自定义 <code>http.RoundTripper</code>（默认克隆池化 HTTP/2 Transport）</td></tr>
+					</tbody>
+				</table>
+			</div>
+
+			<h2>链式构造与结果解码</h2>
+			<pre><code class="language-go">var out CreateOrderResp
+err := c.Post(ctx, "/orders/%s", orderID).
+    Query("dry_run", false).
+    Header("Idempotency-Key", idemKey).
+    JSONBody(req).
+    UnsafeRetry(). // POST 默认不重试；确认下游幂等时显式开启
+    Send(&amp;out)
+
+// 其它请求与结果消费形式：
+// resp, err := c.Get(ctx, "/items").QueryValues(q).Do()
+// raw,  err := c.Get(ctx, "/blob").Bytes()
+// text, err := c.Get(ctx, "/ping").Text()
+// err       := c.Delete(ctx, "/orders/42").Error()</code></pre>
+			<p>
+				请求体只会在整次调用前准备一次（<code>preparedRequest</code>）；若载体实现了 <code>io.ReadSeeker</code>，重试前会自动复位偏移量以便重播。4xx/5xx 响应一律映射为 <code>*httpclient.Error</code>，可通过 <code>HTTPStatus()</code> 或 <code>errs.Status</code> 获取状态码与上游片段。
+			</p>
+
+			<h2>流式响应与并发扇出</h2>
+			<ul>
+				<li>
+					<b><code>Stream(accept string) (*http.Response, error)</code></b>：关闭整包超时截断，仅用超时约束响应头到达，交由调用方流式读取响应体（并自行 <code>Close()</code>）。
+				</li>
+				<li>
+					<b><code>Lines(fn func(line []byte) error) error</code></b>：逐行扫描流式响应（适合 NDJSON / SSE）；当回调返回错误时立刻停止读取且不将提前终止记为熔断失败。
+				</li>
+				<li>
+					<b><code>httpclient.Pool(ctx, fns...)</code></b>：并发执行多路出站调用并收集首个错误取消其余请求，同时包级快捷函数 <code>httpclient.Get/Post/Put/Patch/Delete/Do</code> 使用默认池化客户端。
+				</li>
+			</ul>
+			<figure class="mermaid-figure">
+				<pre class="mermaid">
+flowchart LR
+    R["Request 构建&lt;br/&gt;Query / Header / JSONBody"] --> P["prepare（一次编码）"]
+    P --> L{"重试循环&lt;br/&gt;ctx + Retry-After"}
+    L --> B{"Breaker 检查"}
+    B --> T["pooled HTTP/2 Transport&lt;br/&gt;traceparent + 跨域脱敏重定向"]
+    T -->|408/429/5xx 且可重试| L
+    T -->|2xx| OK["Do / Send / Lines / Stream"]
+    T -->|4xx / 重试耗尽| ERR["*httpclient.Error"]
+    classDef hi fill:#fdf6f0,stroke:#c8641f,color:#2b2722
+    class L,B hi
+				</pre>
+				<figcaption>
+					每次请求先编码一次请求体、再进入退避重试与熔断保护，避免在重试循环里重复序列化或泄漏底层连接。
+				</figcaption>
+			</figure>
+
+			<h2>安全与边界守卫</h2>
+			<ul>
+				<li><b>凭证跨宿主保护</b>：重定向若跨 host 或从 HTTPS 降级为 HTTP，自动剥离 <code>Authorization</code>、<code>Cookie</code> 与 <code>X-API-Key</code>，超过 10 次重定向直接报错退出。</li>
+				<li><b>转义路径不二次编码</b>：拼装路径时保留 <code>RawPath</code>（例如对象存储 key 里的 <code>%2F</code>）。</li>
+				<li><b>错误详情仅 Debug 输出</b>：状态错误只在 <code>slog.LevelDebug</code> 开启时记录调试日志，并按 UTF-8 字符安全截断响应预览。</li>
+			</ul>
+
+			<h2>相关</h2>
+			<ul>
+				<li><a href="llm.html">LLM 客户端</a>：基于 <code>httpclient</code> 实现四种模型线协议与 SSE 流式解析。</li>
+				<li><a href="resilience.html">稳定性防护</a>：配合 <code>breaker</code> 与 <code>retry</code> 使用的注意事项。</li>
+			</ul>
+		</main>
+		<script src="../../assets/mermaid.min.js" defer></script>
+		<script src="../../assets/search-index.js" defer></script>
+		<script src="../../assets/site.js" defer></script>
+	</body>
+</html>

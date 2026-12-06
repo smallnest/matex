@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>event — 同步/异步事件总线与事务感知 — matex</title>
+		<meta name="description" content="examples/event：event.Bus 解耦下单主流程与统计/收据/审计监听器，支持异步与 db.WithTx 提交后派发。" />
+		<link rel="stylesheet" href="../assets/site.css" />
+	</head>
+	<body data-page="examples/event">
+		<a class="skip-link" href="#main">跳到正文</a>
+		<main id="main" class="content prose">
+			<h1>event — 同步/异步事件总线与事务感知</h1>
+			<p class="lede">
+				<code>pkg/core/event</code> 让"下单成功后要做的事"从 handler 里剥离：handler 只派发一个 <code>OrderPlaced</code> 值事件；统计、慢收据与审计各自订阅，互不耦合。
+			</p>
+
+			<h2>运行</h2>
+			<p>
+				完全离线。HTTP 默认监听 <code>:8089</code>，配置文件是目录里的 <code>config.yaml</code>。
+			</p>
+			<pre><code class="language-bash">go run ./examples/event
+curl -X POST localhost:8089/api/v1/orders -d '{"id":1,"total":99,"buyer":"alice"}'
+curl localhost:8089/api/v1/stats    # receipts 稍后 +1（异步监听器在后台跑）
+go test ./examples/event</code></pre>
+
+			<h2>它演示了什么</h2>
+			<ul>
+				<li><b>同步监听</b>：在 <code>Dispatch</code> 内按订阅顺序跑完，出错直接返回给调用方。</li>
+				<li><b>异步监听</b>：传 <code>event.Async()</code> 交给后台 <code>Drainer</code>，错只记日志，不阻塞主请求。</li>
+				<li><b>按接口订阅</b>：监听 <code>Auditable</code> 接口即可收到所有实现它的事件，无需枚举具体类型。</li>
+				<li><b>事务提交后派发</b>：在 <code>db.WithTx</code> 里调 <code>Dispatch</code> 时自动挂入 <code>db.AfterCommit</code>，回滚即丢弃。</li>
+			</ul>
+
+			<h2>核心代码</h2>
+			<pre><code class="language-go">s.bus = event.New()
+s.bus.On(s.stats.record)                 // 同步监听器
+s.bus.On(s.sendReceipt, event.Async())   // 异步监听器
+s.bus.On(s.audit)                        // 接口订阅（Auditable）
+
+if err := s.bus.Dispatch(ctx, o); err != nil {
+	return nil, err
+}</code></pre>
+
+			<h2>相关</h2>
+			<ul>
+				<li><a href="../guide/concepts/task-event.html">并发任务与领域事件</a>：无锁派发与 <code>db.WithTx</code> 提交后触发。</li>
+				<li><a href="index.html">示例索引</a>：全部 25 个可运行示例。</li>
+			</ul>
+		</main>
+		<script src="../assets/mermaid.min.js" defer></script>
+		<script src="../assets/search-index.js" defer></script>
+		<script src="../assets/site.js" defer></script>
+	</body>
+</html>

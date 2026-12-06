@@ -4,7 +4,7 @@
 		<meta charset="utf-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1" />
 		<title>pkg/core 速查 — matex</title>
-		<meta name="description" content="matex pkg/core 的 26 个包：用途、是否 opt-in、关键 API 一页速查。" />
+		<meta name="description" content="matex pkg/core 的 37 个包：用途、是否 opt-in、关键 API 一页速查。" />
 		<link rel="stylesheet" href="../../assets/site.css" />
 	</head>
 	<body data-page="guide/reference/packages">
@@ -12,8 +12,8 @@
 		<main id="main" class="content prose">
 			<h1>pkg/core 速查</h1>
 			<p class="lede">
-				26 个包，全部有包级文档注释与直接测试。<b>opt-in</b> 指需要配置文件里存在对应段
-				（或代码里显式挂载），否则整个包是 no-op 或干脆不存在。
+				37 个包，全部有包级文档注释与直接测试。<b>opt-in</b> 指需要在 <code>verticle.With</code> 中挂载模块并在配置里写对应段
+				（或代码里显式调用），否则整个包是 no-op 或干脆不存在。
 			</p>
 
 			<h2>驱动与编排</h2>
@@ -62,6 +62,21 @@
 						<td>Web 层：无框架的 <code>net/http</code> server、封套 handler 约定、两个中间件槽、默认安全头</td>
 						<td>始终（HTTP 默认形态）</td>
 					</tr>
+					<tr>
+						<td><code>jsonx</code></td>
+						<td>基于 Go 1.27 <code>encoding/json/v2</code> 的确定性 JSON 编解码与 <code>jsonx.Duration</code></td>
+						<td>按需调用</td>
+					</tr>
+					<tr>
+						<td><code>validate</code></td>
+						<td><code>typePlan</code> 缓存 + 单遍 <code>jsontext.Decoder</code> 绑定、Query 解析与 <code>Rules</code> 校验</td>
+						<td>按需调用</td>
+					</tr>
+					<tr>
+						<td><code>httpclient</code></td>
+						<td>复用连接池 + HTTP/2 客户端：保留原始路径转义、跨宿主脱敏、可重播退避重试与流式响应</td>
+						<td>按需调用</td>
+					</tr>
 				</tbody>
 				</table>
 			</div>
@@ -104,13 +119,13 @@
 						</tr>
 						<tr>
 							<td><code>grpcx</code></td>
-							<td>gRPC server（绑定监听、健康服务、reflection、优雅关停）与 fail-fast 拨号器</td>
-							<td><code>grpc:</code> 段 + 实现 <code>GRPCRegistrar</code></td>
+							<td>gRPC server（绑定监听、健康服务、reflection、优雅关停）与 <code>DialEnv</code> fail-fast 拨号器</td>
+							<td><code>grpcx.Module()</code> + <code>grpc:</code> 段 + 实现 <code>grpcx.Registrar</code></td>
 						</tr>
 						<tr>
 							<td><code>rpcx</code></td>
-							<td>rpcx server 与客户端助手，链路传播内置</td>
-							<td><code>rpcx:</code> 段 + 实现 <code>RPCXRegistrar</code></td>
+							<td>rpcx server 与 <code>PeerClientEnv</code>/<code>ClientWithEnv</code> 客户端助手，链路传播内置</td>
+							<td><code>rpcx.Module()</code> + <code>rpcx:</code> 段 + 实现 <code>rpcx.Registrar</code></td>
 						</tr>
 					</tbody>
 				</table>
@@ -153,9 +168,29 @@
 							<td>代码内（选主需 redis）</td>
 						</tr>
 						<tr>
+							<td><code>task</code></td>
+							<td>并发任务组（<code>Run</code>/<code>Both</code>/<code>First</code>/<code>Group</code>/<code>Map</code>）与停机排空的后台任务</td>
+							<td>按需调用</td>
+						</tr>
+						<tr>
+							<td><code>event</code></td>
+							<td>无锁快照事件总线：同步/异步监听器、接口匹配与 <code>db.WithTx</code> 提交后派发</td>
+							<td>按需调用</td>
+						</tr>
+						<tr>
+							<td><code>queue</code></td>
+							<td>数据库持久化任务队列：64 行批量入队、单 SQL <code>UPDATE ... RETURNING</code> 抢占与批次回调</td>
+							<td>需 <code>*db.DB</code></td>
+						</tr>
+						<tr>
+							<td><code>workflow</code></td>
+							<td>持久化工作流编排引擎：确定性重放、<code>Sleep</code>/<code>Wait</code>/<code>Suspend</code>、租约取消与分批清理</td>
+							<td>需 <code>*db.DB</code></td>
+						</tr>
+						<tr>
 							<td><code>auth</code></td>
 							<td>Bearer token 验签（HMAC 密钥或 JWKS/OIDC），把调用方作为 <code>Principal</code> 放进 ctx</td>
-							<td><code>auth:</code> 段 + 挂 middleware</td>
+							<td><code>auth.Module()</code> + <code>auth:</code> 段 + 挂 middleware</td>
 						</tr>
 						<tr>
 							<td><code>feature</code></td>
@@ -171,7 +206,7 @@
 				</table>
 			</div>
 
-			<h2>AI 与测试基座</h2>
+			<h2>基础微工具与测试基座</h2>
 			<div class="table-wrap">
 				<table>
 					<thead>
@@ -184,8 +219,33 @@
 					<tbody>
 						<tr>
 							<td><code>llm</code></td>
-							<td>统一 LLM 客户端：四种线协议 + 规范请求/响应；另有 System One（Jev）决策问答</td>
+							<td>基于 <code>httpclient</code> 的统一 LLM 客户端：四种线协议、同步 <code>*Stream</code> 与 Jev 决策问答</td>
 							<td>代码内</td>
+						</tr>
+						<tr>
+							<td><code>id</code></td>
+							<td>并发无锁单调紧凑 UUIDv7（<code>NewCompact</code>/<code>NewCompactAt</code>）</td>
+							<td>按需调用</td>
+						</tr>
+						<tr>
+							<td><code>clock</code></td>
+							<td>上下文时间源（<code>Now(ctx)</code>）与可控假时钟（<code>WithFake</code>/<code>Advance</code>）</td>
+							<td>按需调用</td>
+						</tr>
+						<tr>
+							<td><code>once</code></td>
+							<td>带作用域的单次执行协调，leader 取消时等待方自动接力重试</td>
+							<td>按需调用</td>
+						</tr>
+						<tr>
+							<td><code>lottery</code></td>
+							<td>加权抽签与概率触发工具</td>
+							<td>按需调用</td>
+						</tr>
+						<tr>
+							<td><code>pagination</code></td>
+							<td>页码规范化与有界 4 KiB 游标分页</td>
+							<td>按需调用</td>
 						</tr>
 						<tr>
 							<td><code>dbtest</code></td>
@@ -212,10 +272,10 @@
 				<pre class="mermaid">
 flowchart LR
     BIZ["internal/ 业务代码"] --> V["verticle · app"]
-    BIZ --> HX["httpx · errs · obs · config"]
-    BIZ --> ST["db · redis · memcache · kafka"]
-    BIZ --> GO["auth · ratelimit · breaker · retry<br/>idempotency · cache · cron · feature · audit"]
-    BIZ --> AI["llm"]
+    BIZ --> HX["httpx · validate · jsonx · errs · obs · config · httpclient"]
+    BIZ --> ST["db · redis · memcache · kafka · grpcx · rpcx"]
+    BIZ --> GO["auth · ratelimit · breaker · retry · idempotency<br/>cache · cron · task · event · queue · workflow · feature · audit"]
+    BIZ --> AI["llm · id · clock · once · lottery · pagination"]
     ST --> DRV["第三方驱动"]
     HX --> DRV2["prometheus · otel · slog"]
     classDef core fill:#fdf6f0,stroke:#c8641f,color:#2b2722

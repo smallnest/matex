@@ -5,7 +5,7 @@ description: 在 matex 中接入 gRPC 微服务：配置 grpc 段、注册 gRPC 
 
 # 接入 gRPC 微服务
 
-matex 的 gRPC 由 verticle 统一管理生命周期：配置 `grpc:` 段即创建 gRPC server，服务实现 `verticle.GRPCRegistrar` 接口注册，client 用 `env.GRPCClient` 初始化（自动 fail-fast 拨号 + 关闭清理）。
+matex 的 gRPC 由 `grpcx.Module()` 接入生命周期：在 `verticle.Run` 传 `verticle.With(grpcx.Module())`，配置 `grpc:` 段即创建 gRPC server，服务实现 `grpcx.Registrar` 接口注册，client 用 `grpcx.DialEnv` 初始化（自动 fail-fast 拨号 + 关闭清理）。
 
 ## 步骤
 
@@ -32,7 +32,7 @@ protoc --go_out=gen/proto --go-grpc_out=gen/proto -I proto proto/greeter.proto
 
 ### 3. 注册 gRPC 服务（internal/app/service.go）
 
-让服务实现 `verticle.GRPCRegistrar`：
+让服务实现 `grpcx.Registrar`：
 
 ```go
 func (s *DemoService) RegisterGRPC(g *grpc.Server) {
@@ -44,7 +44,7 @@ func (s *DemoService) RegisterGRPC(g *grpc.Server) {
 
 ```go
 func (s *DemoService) Setup(ctx context.Context, env *verticle.Env) error {
-	conn, err := env.GRPCClient(ctx, "user-service:9090") // K8s Service DNS 名或 host:port
+	conn, err := grpcx.DialEnv(ctx, env, "user-service:9090") // K8s Service DNS 名或 host:port
 	if err != nil {
 		return err
 	}
@@ -57,7 +57,7 @@ func (s *DemoService) Setup(ctx context.Context, env *verticle.Env) error {
 ## 约定
 
 - gRPC server 与 HTTP server 是**同一个进程的两个 listener**，由 verticle 一起启动、一起优雅退出（GracefulStop，超时强停）。
-- 服务内通信默认**明文**（insecure，集群内网）。要 TLS 时给 `env.GRPCClient` 传 `grpc.WithTransportCredentials(...)`。
+- 服务内通信默认**明文**（insecure，集群内网）。要 TLS 时给 `grpcx.DialEnv` 传 `grpc.WithTransportCredentials(...)`。
 - `RegisterGRPC` 只在 `grpc.addr` 非空时被调用；未实现该接口则打 warning，**且不监听端口**（避免空端口被探活误判为健康）。
 - 健康状态：监听后报 `SERVING`，关停时先转 `NOT_SERVING` 再排空。K8s 可用 `grpc_health_probe` 或原生 gRPC 探针。
 - client 连接在 `Setup` 里初始化（fail-fast：`grpc.dial_timeout` 内连不上就启动失败）。

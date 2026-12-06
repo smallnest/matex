@@ -31,11 +31,11 @@ go test ./examples/cache
 ## 用法
 
 ```go
-db, _ := env.DB()
+d, _ := db.From(env)
 u, err := cache.GetOrLoad(ctx, s.redis, cache.Key("user", id),
 	cache.Config{TTL: 30 * time.Second, Jitter: 5 * time.Second},
 	func(ctx context.Context) (User, error) {
-		return dao.ByID(ctx, db, id)   // 回源：DB / 下游 / 计算
+		return dao.ByID(ctx, d, id)   // 回源：DB / 下游 / 计算
 	})
 ```
 

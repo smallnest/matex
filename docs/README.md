@@ -19,11 +19,11 @@ docs/
     introduction.html         介绍与取舍
     quickstart.html           快速开始
     architecture.html         架构总览（启动序列、依赖方向）
-    concepts/*.html           按能力分类的 16 页正文
+    concepts/*.html           按能力分类的 21 页正文
     reference/*.html          pkg/core 速查、目录约定、命令与部署、AI skills
   examples/
     index.html                示例索引
-    <name>.html               20 个示例各一页
+    <name>.html               25 个示例各一页
   design.md                   设计取舍（也在站点外被 README 引用）
   assets/
     site.css                  全部样式（唯一 CSS 文件）

@@ -37,22 +37,22 @@
 }</code></pre>
 			<p>
 				<code>verticle.Run</code> 把其余全部接管：加载配置 → 初始化日志 → 灌功能开关 →
-				建链路追踪 → 按配置建 db/redis/memcache/kafka/auth → 调 <code>Setup</code> →
+				建链路追踪 → 按挂载模块（<code>verticle.With(db.Module(), ...)</code>）建 db/redis/memcache/kafka/auth → 调 <code>Setup</code> →
 				建 HTTP server 与路由 → 运行 → 信号触发优雅退出。
 			</p>
 
 			<h3>"配了才建"是什么意思</h3>
 			<p>
-				基础设施句柄对业务是私有的，一律经 <code>Env</code> 访问器读取。<b>没有配置段就没有
-				这个依赖</b>，此时它是 <code>nil</code>，而访问器让这件事显式：
+				基础设施句柄对业务是私有的，一律经包级访问器读取。<b>没有挂载模块或没有配置段就没有
+				这个依赖</b>，访问器让这件事显式：
 			</p>
 			<pre><code class="language-go">// 可选依赖：逗号-ok
-if db, ok := env.DB(); ok {
-    deps.DB = db
+if d, ok := db.From(env); ok {
+    deps.DB = d
 }
 
 // 必需依赖：缺失即启动失败
-db, err := env.RequireDB()</code></pre>
+d, err := db.Require(env)</code></pre>
 			<p>
 				好处是一个只配了 <code>http:</code> 段的服务能零依赖起来，而它不会为 Kafka、
 				链路追踪、认证付出任何代价——那些代码路径根本不存在。<code>make run-min</code>
@@ -193,7 +193,7 @@ db, err := env.RequireDB()</code></pre>
 				<li><b>不 import Web 框架</b>：第二条 depguard 规则，业务代码与示例都适用。</li>
 				<li>
 					<b>无 Docker 也能跑全量测试</b>：SQLite、miniredis、kfake、进程内 gRPC·rpcx，
-					所以 <code>make ci</code> 能验证全部 20 个示例。
+					所以 <code>make ci</code> 能验证全部 25 个示例。
 				</li>
 			</ul>
 			<p>

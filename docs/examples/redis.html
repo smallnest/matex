@@ -31,7 +31,7 @@
 go run ./examples/redis       # 等价于 make example NAME=redis</code></pre>
 			<div class="callout callout--warn">
 				<span class="callout__label">未配 redis 段会直接启动失败</span>
-				<code>Setup</code> 用 <code>env.Redis()</code> 逗号-ok 取值，取不到就返回错误。
+				<code>Setup</code> 用 <code>redis.From(env)</code> 逗号-ok 取值，取不到就返回错误。
 				这是刻意的：这个示例的全部能力都依赖 Redis，静默降级只会让问题更晚暴露。
 			</div>
 

@@ -60,7 +60,7 @@ traceparent 传播，接上之后**跨进程链路自动续接**：
 
 - 服务端：`grpcx.New` / `rpcx.New` 会自动提取入站 `traceparent`，开一个 `SpanKindServer`
   span，并把它挂在 `rpc.system`/`rpc.method` 属性上。
-- 客户端：`env.GRPCClient` / `env.RPCXClient` / `env.RPCXClientWith` 返回的客户端在每次
+- 客户端：`grpcx.DialEnv` / `rpcx.PeerClientEnv` / `rpcx.ClientWithEnv` 返回的客户端在每次
   调用时会自动开 `SpanKindClient` span 并注入 `traceparent`。
 - 关闭 tracing 时全部是 no-op，业务代码不用写任何条件。
 

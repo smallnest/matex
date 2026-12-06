@@ -65,8 +65,8 @@
   connect_timeout: 5s
   slow_threshold: 250ms</code></pre>
 			<p>
-				删掉 <code>db:</code> 段即禁用：<code>env.DB()</code> 返回 <code>ok=false</code>，
-				需要数据库的服务用 <code>env.RequireDB()</code>，此时启动直接失败。
+				删掉 <code>db:</code> 段或未挂载 <code>db.Module()</code> 即禁用：<code>db.From(env)</code> 返回 <code>ok=false</code>，
+				需要数据库的服务用 <code>db.Require(env)</code>，此时启动直接失败。
 			</p>
 			<div class="callout callout--note">
 				<span class="callout__label">SQLite 的连接池是 1</span>
@@ -151,10 +151,10 @@ func (articleDAO) bySlug(ctx context.Context, q db.Querier, slug string) (*Artic
 	return db.QueryOne[Article](ctx, q, `SELECT * FROM articles WHERE slug = ?`, slug)
 }
 
-db, _ := env.RequireDB()
-a, err := dao.bySlug(ctx, db, "hello-matex")           // 池上
+d, _ := db.Require(env)
+a, err := dao.bySlug(ctx, d, "hello-matex")           // 池上
 
-err = db.WithTx(ctx, func(ctx context.Context, tx *db.Tx) error {
+err = d.WithTx(ctx, func(ctx context.Context, tx *db.Tx) error {
 	_, err := dao.bySlug(ctx, tx, "hello-matex")       // 同一份代码，事务内
 	return err                                          // 事务里能读到本事务自己的写
 })</code></pre>
@@ -249,6 +249,29 @@ if err != nil {
 				<li><code>RETURNING</code> 只有 postgres / sqlite 有；MySQL 用 <code>LastInsertId</code>
 					或再查一次。</li>
 			</ul>
+
+			<h2>嵌套事务（Savepoint）与提交后钩子（AfterCommit）</h2>
+			<p>
+				当外层已经通过 <code>WithTx</code> 开启事务时，同一个 <code>*db.DB</code> 上嵌套调用 <code>d.WithTx(ctx, ...)</code>
+				会经由 <code>db.TxFrom(ctx)</code> 自动感知外层事务并退化为 SQL <b>savepoint</b>——而不是再去池里抢第二个连接（SQLite 单写连接池若开第二个事务会直接自锁）。
+			</p>
+			<ul>
+				<li><code>db.InTx(ctx)</code>：判断当前是否正处于活跃事务内。</li>
+				<li>
+					<code>db.AfterCommit(ctx, fn)</code>：注册仅在<b>最外层事务提交成功</b>后才执行的回调，回调运行在脱离外层取消状态的独立 ctx 下；
+					外层回滚或 panic 时整组丢弃，内层 savepoint 回滚仅丢弃该内层注册的钩子；在非事务 ctx 下调用则立即执行。
+				</li>
+			</ul>
+			<pre><code class="language-go">err := d.WithTx(ctx, func(ctx context.Context, tx *db.Tx) error {
+	if _, err := tx.Exec(ctx, `UPDATE accounts SET balance = balance - ? WHERE id = ?`, amt, from); err != nil {
+		return err
+	}
+	// 内层调用自动使用 savepoint；event.Bus / queue.Queue 亦复用 AfterCommit，
+	// 保证只在数据库 COMMIT 成功后才真正发布事件或入队作业。
+	return db.AfterCommit(ctx, func(ctx context.Context) error {
+		return notifyLedgerCommitted(ctx, from, amt)
+	})
+})</code></pre>
 
 			<h2>迁移：按文件名序，只追加</h2>
 			<p>

@@ -22,9 +22,9 @@
   client_id: matex
   dlq_topic: my.events.dlq                    # 留空则不启用 DLQ</code></pre>
 			<p>
-				<code>brokers</code> 留空即禁用：<code>env.Kafka()</code> 返回 <code>ok=false</code>，
-				<code>env.RequireKafka()</code> 则让启动失败。<code>verticle.Run</code> 按这段配置建
-				<b>一个</b>生产者给所有业务复用，取到后用 <code>env.KafkaCfg</code>（同一份 brokers /
+				<code>brokers</code> 留空即禁用：<code>kafka.From(env)</code> 返回 <code>ok=false</code>，
+				<code>kafka.Require(env)</code> 则让启动失败。<code>verticle.Run</code>（挂载 <code>kafka.Module()</code>）按这段配置建
+				<b>一个</b>生产者给所有业务复用，取到后用 <code>kafka.ConfigFrom(env)</code>（同一份 brokers /
 				client id）去建消费者。
 			</p>
 
@@ -79,14 +79,15 @@ err = p.SendJSON(ctx, topic, key, obj)     // 同步 + JSON 序列化</code></pr
 	if err := env.DecodeService(&amp;s.cfg); err != nil {
 		return err
 	}
-	p, ok := env.Kafka()
+	p, ok := kafka.From(env)
 	if !ok {
 		return errors.New("kafkademo: the `kafka:` section is required")
 	}
 	s.p = p
 
 	if s.cfg.Consume {
-		cfg, topic, group := env.KafkaCfg, s.cfg.Topic, s.cfg.Group
+		cfg, _ := kafka.ConfigFrom(env)
+		topic, group := s.cfg.Topic, s.cfg.Group
 		env.Block("consumer", func(ctx context.Context) error {
 			return kafka.RunConsumer(ctx, cfg, group, []string{topic}, s.handle)
 		})
@@ -119,8 +120,9 @@ err = p.SendJSON(ctx, topic, key, obj)     // 同步 + JSON 序列化</code></pr
 				需要给毒消息留证据、能重放时，把 <code>RunConsumer</code> 换成 <code>RunConsumerDLQ</code>：
 			</p>
 			<pre><code class="language-go">env.Block("consumer", func(ctx context.Context) error {
-	dlq, _ := env.RequireKafka()   // 业务不必再建一个生产者
-	return kafka.RunConsumerDLQ(ctx, env.KafkaCfg, group, []string{topic}, s.handle, dlq)
+	dlq, _ := kafka.Require(env)   // 业务不必再建一个生产者
+	kcfg, _ := kafka.ConfigFrom(env)
+	return kafka.RunConsumerDLQ(ctx, kcfg, group, []string{topic}, s.handle, dlq)
 })</code></pre>
 			<p>handler 失败时，消息以 <code>kafka.DLQRecord</code> 的 JSON 形态写入 <code>dlq_topic</code>：</p>
 			<pre><code class="language-go">type DLQRecord struct {

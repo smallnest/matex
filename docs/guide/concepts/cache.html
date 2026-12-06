@@ -156,7 +156,7 @@ cache.Key("order", id, "items")  // "order:9:items"</code></pre>
 	if err := env.DecodeService(&amp;s.cfg); err != nil {
 		return err
 	}
-	if rc, ok := env.Redis(); ok {   // 逗号-ok：没配 redis 就留 nil
+	if rc, ok := redis.From(env); ok {   // 逗号-ok：没配 redis 就留 nil
 		s.redis = rc
 	}
 	s.users = newUserStore()
