@@ -78,4 +78,24 @@ func TestRandom(t *testing.T) {
 	if _, err := Random(-1); err == nil {
 		t.Fatal("Random(-1) succeeded")
 	}
+	b0, err := Random(0)
+	if err != nil || len(b0) != 0 {
+		t.Fatalf("Random(0) = %v, %v", b0, err)
+	}
+}
+
+func TestMonotonicSameMillisecondULIDAndCompactAt(t *testing.T) {
+	u1, u2 := ULID(), ULID()
+	if u1 >= u2 {
+		t.Fatalf("same-ms ULIDs not monotonic: %q >= %q", u1, u2)
+	}
+	ts := time.Date(2026, 12, 6, 0, 0, 0, 0, time.UTC)
+	c1, c2 := NewCompactAt(ts), NewCompactAt(ts)
+	if len(c1) != 32 || len(c2) != 32 || c1 >= c2 {
+		t.Fatalf("NewCompactAt not monotonic: %q >= %q", c1, c2)
+	}
+	ms, ok := Time(c1)
+	if !ok || ms != ts.UnixMilli() {
+		t.Fatalf("Time(%q) = %d, %v; want %d", c1, ms, ok, ts.UnixMilli())
+	}
 }

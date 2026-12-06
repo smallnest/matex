@@ -1,58 +1,41 @@
-// Package idempotency makes a write happen once even if the request arrives
-// twice — a client retry, a double click, a redelivered webhook.
-//
-// The caller sends a unique Idempotency-Key; the first request runs and its
-// outcome is stored, later ones with the same key get that stored outcome
-// back instead of running again:
-//
-//	srv.Use(v.Middleware())
-//	srv.Handle("POST", "/api/v1/payments", pay)
-//
-//	// then, with a redis-backed store:
-//	rc, _ := env.Redis()
-//	srv.Use(idempotency.Middleware(idempotency.NewRedis(rc), idempotency.Config{}))
-//
-// A second request that arrives while the first is still running is
-// rejected with 409 rather than being run in parallel — that is the case
-// the key exists to prevent.
-//
-// Server-side failures (5xx) release the key instead of being stored, so a
-// retry can still succeed; client errors and successes are replayed.
+// Package idempotency deduplicates non-idempotent HTTP mutations using an
+// Idempotency-Key header scoped by method, route path, and caller principal.
 package idempotency
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/smallnest/matex/pkg/core/auth"
 	"github.com/smallnest/matex/pkg/core/errs"
 	"github.com/smallnest/matex/pkg/core/httpx"
+	"github.com/smallnest/matex/pkg/core/id"
 	"github.com/smallnest/matex/pkg/core/jsonx"
 	"github.com/smallnest/matex/pkg/core/obs"
 	"github.com/smallnest/matex/pkg/core/redis"
 )
 
-// Codes for the two ways a duplicate is answered.
 const (
-	CodeInProgress = 40902 // 409: the first request is still running
-	CodeCorrupt    = 50002 // 500: a stored outcome could not be read back
+	CodeInProgress    = 40902
+	CodeCorrupt       = 50002
+	defaultMaxEntries = 100_000
+	evictBatchSize    = 32
 )
 
-// Config configures the middleware.
+// Config configures idempotency deduplication.
 type Config struct {
-	// Header carries the caller's key.
-	Header string
-	// TTL is how long an outcome is replayable.
-	TTL time.Duration
-	// Prefix namespaces the keys inside the store.
-	Prefix string
-	// Methods are the HTTP methods that are deduplicated. GET and friends
-	// are already idempotent and carrying a key for them is noise.
-	Methods []string
+	Header     string
+	TTL        time.Duration
+	Prefix     string
+	Methods    []string
+	MaxEntries int
+	// Scope optionally overrides the caller identity discriminator in keys
+	// (defaults to the authenticated auth.Principal.Subject when present).
+	Scope func(context.Context, *http.Request) string
 }
 
 func (c Config) withDefaults() Config {
@@ -71,19 +54,10 @@ func (c Config) withDefaults() Config {
 	return c
 }
 
-func (c Config) covers(method string) bool {
-	for _, m := range c.Methods {
-		if m == method {
-			return true
-		}
-	}
-	return false
-}
+func (c Config) covers(method string) bool { return slices.Contains(c.Methods, method) }
 
-// Outcome is what the first request produced. It is serialized as-is, so it
-// must stay JSON-friendly.
+// Outcome is the stored response of a completed idempotent execution.
 type Outcome struct {
-	// Failed marks a stored error (4xx class) rather than a success.
 	Failed     bool        `json:"failed,omitzero"`
 	Kind       int         `json:"kind,omitzero"`
 	Code       int         `json:"code,omitzero"`
@@ -92,26 +66,28 @@ type Outcome struct {
 	Data       jsonx.Value `json:"data,omitzero"`
 }
 
-// Store keeps track of keys claimed for processing and their outcomes.
-// Implementations: Memory and Redis.
+// Store persists in-flight locks and finished outcomes.
 type Store interface {
-	// Begin claims key. It returns false when the key is already claimed —
-	// either in flight or finished.
 	Begin(ctx context.Context, key string, ttl time.Duration) (bool, error)
-	// Load returns a finished outcome. found is false while the first
-	// request is still running.
 	Load(ctx context.Context, key string) (Outcome, bool, error)
-	// Finish stores outcome, or releases the key when outcome is nil (used
-	// for server-side failures, so a retry may still succeed).
 	Finish(ctx context.Context, key string, outcome *Outcome, ttl time.Duration) error
 }
 
-// ---------------------------------------------------------------- middleware
+type ownerKey struct{}
 
-// Middleware answers duplicate requests from the stored outcome.
-//
-// A store failure lets the request through unguarded: losing deduplication
-// is bad, but refusing every write because the store hiccuped is worse.
+func withOwnerToken(ctx context.Context, tok string) context.Context {
+	return context.WithValue(ctx, ownerKey{}, tok)
+}
+
+func ownerTokenFrom(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	tok, _ := ctx.Value(ownerKey{}).(string)
+	return tok
+}
+
+// Middleware deduplicates matching requests using store.
 func Middleware(store Store, cfg Config) httpx.Middleware {
 	cfg = cfg.withDefaults()
 	return func(next httpx.HandlerFunc) httpx.HandlerFunc {
@@ -120,9 +96,17 @@ func Middleware(store Store, cfg Config) httpx.Middleware {
 			if raw == "" || !cfg.covers(r.Method) {
 				return next(ctx, r)
 			}
-			key := cfg.Prefix + raw
 
-			claimed, err := store.Begin(ctx, key, cfg.TTL)
+			scope := ""
+			if cfg.Scope != nil {
+				scope = cfg.Scope(ctx, r)
+			} else if p, ok := auth.FromContext(ctx); ok && p.Subject != "" {
+				scope = p.Subject
+			}
+			key := cfg.Prefix + r.Method + ":" + r.URL.Path + ":" + scope + ":" + raw
+
+			ownCtx := withOwnerToken(ctx, id.NewCompact())
+			claimed, err := store.Begin(ownCtx, key, cfg.TTL)
 			if err != nil {
 				obs.Warn(ctx, "idempotency store unavailable; running unguarded", "err", err)
 				return next(ctx, r)
@@ -131,32 +115,36 @@ func Middleware(store Store, cfg Config) httpx.Middleware {
 				return replay(ctx, store, key, cfg.Header)
 			}
 
-			data, err := next(ctx, r)
-			// A timeout or canceled attempt is released, not stored: the
-			// effect may or may not have happened, so a retry must stay free
-			// to try instead of replaying 504 for the whole TTL. classify
-			// already releases plain 5xx the same way; errors.Is also catches
-			// a cancellation buried under a non-5xx errs wrap.
 			var outcome *Outcome
+			completed := false
+			defer func() {
+				// Always release or finalize without inheriting caller cancel,
+				// preventing panics or disconnects from pinning 409 locks for 24h.
+				finCtx, cancel := context.WithTimeout(context.WithoutCancel(ownCtx), 5*time.Second)
+				defer cancel()
+				var toStore *Outcome
+				if completed {
+					toStore = outcome
+				}
+				if ferr := store.Finish(finCtx, key, toStore, cfg.TTL); ferr != nil {
+					obs.Warn(finCtx, "storing idempotent outcome failed", "err", ferr)
+				}
+			}()
+
+			data, err := next(ctx, r)
 			if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
 				outcome = classify(data, err)
 			}
-			if ferr := store.Finish(ctx, key, outcome, cfg.TTL); ferr != nil {
-				obs.Warn(ctx, "storing the idempotent outcome failed", "err", ferr)
-			}
+			completed = true
 			return data, err
 		}
 	}
 }
 
-// replay answers a duplicate request.
 func replay(ctx context.Context, store Store, key, header string) (any, error) {
 	outcome, found, err := store.Load(ctx, key)
 	if err != nil {
-		// The store let us claim the key but cannot tell us the outcome;
-		// fail closed here, because running the work twice is exactly what
-		// the caller asked us to prevent.
-		obs.Error(ctx, "idempotency store failed on read; refusing the duplicate", "err", err)
+		obs.Error(ctx, "idempotency store failed on read", "err", err)
 		return nil, errs.Internal(CodeCorrupt, "idempotency state is unavailable")
 	}
 	if !found {
@@ -165,7 +153,6 @@ func replay(ctx context.Context, store Store, key, header string) (any, error) {
 	return outcome.value()
 }
 
-// value turns a stored outcome back into what the envelope expects.
 func (o Outcome) value() (any, error) {
 	if o.Failed {
 		e := errs.New(errs.Kind(o.Kind), o.Code, o.Msg)
@@ -178,29 +165,21 @@ func (o Outcome) value() (any, error) {
 		return nil, e
 	}
 	if len(o.Data) == 0 {
-		return nil, nil // the first request answered 204
+		return nil, nil
 	}
-	// UseNumber keeps integers larger than 2^53 (uint64 ids and the like)
-	// intact; a plain decode would round them to the nearest float64 and
-	// reply with a corrupted value.
-	dec := json.NewDecoder(bytes.NewReader(o.Data))
-	dec.UseNumber()
-	var v any
-	if err := dec.Decode(&v); err != nil {
+	if !o.Data.IsValid() {
 		return nil, errs.Internal(CodeCorrupt, "stored idempotent result is corrupt")
 	}
-	return v, nil
+	return o.Data, nil
 }
 
-// classify decides what to remember. A 5xx is our own failure, not a
-// property of the request, so the key is released instead of being stored:
-// otherwise one bad moment would be replayed to the caller for the whole TTL.
 func classify(data any, err error) *Outcome {
 	if err != nil {
-		status, code, msg := errs.Status(err)
-		if status >= 500 {
+		if errs.IsServerError(err) {
 			return nil
 		}
+		status, code, msg := errs.Status(err)
+		_ = status
 		o := &Outcome{Failed: true, Kind: int(errs.KindOf(err)), Code: code, Msg: msg}
 		if details, ok := errs.DetailsOf(err); ok {
 			if b, mErr := jsonx.Marshal(details); mErr == nil {
@@ -209,101 +188,165 @@ func classify(data any, err error) *Outcome {
 		}
 		return o
 	}
+	if data == nil {
+		return &Outcome{}
+	}
 	b, mErr := jsonx.Marshal(data)
 	if mErr != nil {
-		// Unserializable success: replaying it is impossible, so do not
-		// pretend the key is protected.
 		return nil
 	}
 	if string(b) == "null" {
 		return &Outcome{}
 	}
-	return &Outcome{Data: b}
+	return &Outcome{Data: jsonx.Value(b)}
 }
 
 // ---------------------------------------------------------------- memory store
 
 type entry struct {
 	outcome Outcome
+	owner   string
 	done    bool
 	expires time.Time
 }
 
-// Memory is a process-local store: correct for a single instance, useless
-// across a fleet (each instance would deduplicate only its own traffic).
-// Reach for it in tests and single-replica deployments.
+// Memory is an in-process bounded idempotency store with O(1) amortized eviction.
 type Memory struct {
-	now func() time.Time
+	now        func() time.Time
+	maxEntries int
 
 	mu    sync.Mutex
 	items map[string]entry
+	order []string // insertion FIFO for O(1) bounded eviction
+	head  int
 }
 
-// NewMemory creates an in-process store.
+// NewMemory creates a bounded in-process idempotency store.
 func NewMemory() *Memory {
-	return &Memory{now: time.Now, items: make(map[string]entry)}
+	return NewMemoryWithLimit(defaultMaxEntries)
 }
 
-// Begin implements Store.
-func (m *Memory) Begin(_ context.Context, key string, ttl time.Duration) (bool, error) {
+// NewMemoryWithLimit creates a Memory store capped at maxEntries entries.
+func NewMemoryWithLimit(maxEntries int) *Memory {
+	if maxEntries <= 0 {
+		maxEntries = defaultMaxEntries
+	}
+	return &Memory{
+		now:        time.Now,
+		maxEntries: maxEntries,
+		items:      make(map[string]entry),
+	}
+}
+
+func (m *Memory) Begin(ctx context.Context, key string, ttl time.Duration) (bool, error) {
+	now := m.now()
+	owner := ownerTokenFrom(ctx)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.evictLocked()
-	if e, ok := m.items[key]; ok && m.now().Before(e.expires) {
+
+	m.evictStepLocked(now)
+	if e, ok := m.items[key]; ok && now.Before(e.expires) {
 		return false, nil
 	}
-	m.items[key] = entry{expires: m.now().Add(ttl)}
+	for len(m.items) >= m.maxEntries {
+		if !m.evictOneOldestLocked() {
+			break
+		}
+	}
+	m.items[key] = entry{owner: owner, expires: now.Add(ttl)}
+	m.order = append(m.order, key)
 	return true, nil
 }
 
-// Load implements Store.
 func (m *Memory) Load(_ context.Context, key string) (Outcome, bool, error) {
+	now := m.now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	e, ok := m.items[key]
-	if !ok || !e.done || !m.now().Before(e.expires) {
+	if !ok || !e.done || !now.Before(e.expires) {
 		return Outcome{}, false, nil
 	}
 	return e.outcome, true, nil
 }
 
-// Finish implements Store.
-func (m *Memory) Finish(_ context.Context, key string, outcome *Outcome, ttl time.Duration) error {
+func (m *Memory) Finish(ctx context.Context, key string, outcome *Outcome, ttl time.Duration) error {
+	now := m.now()
+	owner := ownerTokenFrom(ctx)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	if e, ok := m.items[key]; ok && owner != "" && e.owner != "" && e.owner != owner {
+		return nil
+	}
 	if outcome == nil {
 		delete(m.items, key)
 		return nil
 	}
-	m.items[key] = entry{outcome: *outcome, done: true, expires: m.now().Add(ttl)}
+	m.items[key] = entry{outcome: *outcome, owner: owner, done: true, expires: now.Add(ttl)}
 	return nil
 }
 
-// Len reports how many keys are held (for tests and metrics).
 func (m *Memory) Len() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return len(m.items)
 }
 
-func (m *Memory) evictLocked() {
-	now := m.now()
-	for k, e := range m.items {
+func (m *Memory) evictStepLocked(now time.Time) {
+	checked := 0
+	for m.head < len(m.order) && checked < evictBatchSize {
+		k := m.order[m.head]
+		e, ok := m.items[k]
+		if !ok {
+			m.head++
+			checked++
+			continue
+		}
 		if !now.Before(e.expires) {
 			delete(m.items, k)
+			m.head++
+			checked++
+			continue
 		}
+		break
+	}
+	m.compactOrderLocked()
+}
+
+func (m *Memory) evictOneOldestLocked() bool {
+	for m.head < len(m.order) {
+		k := m.order[m.head]
+		m.head++
+		if _, ok := m.items[k]; ok {
+			delete(m.items, k)
+			m.compactOrderLocked()
+			return true
+		}
+	}
+	for k := range m.items {
+		delete(m.items, k)
+		return true
+	}
+	return false
+}
+
+func (m *Memory) compactOrderLocked() {
+	if m.head > 1024 && m.head*2 >= len(m.order) {
+		rem := copy(m.order, m.order[m.head:])
+		clear(m.order[rem:])
+		m.order = m.order[:rem]
+		m.head = 0
 	}
 }
 
 // ---------------------------------------------------------------- redis store
 
-// Redis stores outcomes in redis, so every instance of the service shares
-// one view of which keys are taken.
+// Redis stores idempotency outcomes in Redis across all instances.
 type Redis struct {
 	client *redis.Client
 }
 
-// NewRedis creates a redis-backed store.
+// NewRedis creates a Redis-backed idempotency store.
 func NewRedis(client *redis.Client) *Redis {
 	if client == nil {
 		panic("idempotency: redis client is nil")
@@ -313,17 +356,18 @@ func NewRedis(client *redis.Client) *Redis {
 
 type record struct {
 	Done    bool     `json:"done"`
+	Owner   string   `json:"owner,omitempty"`
 	Outcome *Outcome `json:"outcome,omitempty"`
 }
 
-var inFlight = []byte(`{"done":false}`)
-
-// Begin implements Store with SET NX: exactly one caller wins the key.
 func (r *Redis) Begin(ctx context.Context, key string, ttl time.Duration) (bool, error) {
-	return r.client.Cmdable().SetNX(ctx, key, inFlight, ttl).Result()
+	payload, err := jsonx.Marshal(record{Done: false, Owner: ownerTokenFrom(ctx)})
+	if err != nil {
+		return false, err
+	}
+	return r.client.Cmdable().SetNX(ctx, key, payload, ttl).Result()
 }
 
-// Load implements Store.
 func (r *Redis) Load(ctx context.Context, key string) (Outcome, bool, error) {
 	b, err := r.client.Cmdable().Get(ctx, key).Bytes()
 	if err != nil {
@@ -342,14 +386,45 @@ func (r *Redis) Load(ctx context.Context, key string) (Outcome, bool, error) {
 	return *rec.Outcome, true, nil
 }
 
-// Finish implements Store.
+var finishRedisScript = redis.NewScript(`
+local cur = redis.call("GET", KEYS[1])
+if not cur then
+	if ARGV[2] == "" then
+		return 1
+	end
+	redis.call("SET", KEYS[1], ARGV[2], "PX", ARGV[3])
+	return 1
+end
+if ARGV[1] ~= "" then
+	local ok, decoded = pcall(cjson.decode, cur)
+	if ok and decoded["owner"] and decoded["owner"] ~= "" and decoded["owner"] ~= ARGV[1] then
+		return 0
+	end
+end
+if ARGV[2] == "" then
+	redis.call("DEL", KEYS[1])
+else
+	redis.call("SET", KEYS[1], ARGV[2], "PX", ARGV[3])
+end
+return 1`)
+
 func (r *Redis) Finish(ctx context.Context, key string, outcome *Outcome, ttl time.Duration) error {
-	if outcome == nil {
+	owner := ownerTokenFrom(ctx)
+	var valStr string
+	if outcome != nil {
+		b, err := jsonx.Marshal(record{Done: true, Owner: owner, Outcome: outcome})
+		if err != nil {
+			return err
+		}
+		valStr = string(b)
+	}
+	ms := max(ttl.Milliseconds(), 1)
+	if owner == "" && outcome == nil {
 		return r.client.Del(ctx, key)
 	}
-	b, err := jsonx.Marshal(record{Done: true, Outcome: outcome})
-	if err != nil {
-		return err
+	if owner == "" && outcome != nil {
+		return r.client.Cmdable().Set(ctx, key, valStr, ttl).Err()
 	}
-	return r.client.Cmdable().Set(ctx, key, b, ttl).Err()
+	_, err := finishRedisScript.RunInt(ctx, r.client, []string{key}, owner, valStr, ms)
+	return err
 }

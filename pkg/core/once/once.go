@@ -28,21 +28,24 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 )
 
 type scopeKey struct{}
 
 // scope holds the memoized results of one unit of work.
 type scope struct {
-	mu      sync.Mutex
+	mu      sync.RWMutex
 	entries map[any]*entry
 }
 
 type entry struct {
-	done  chan struct{}
-	value any
-	err   error
-	panic any // set when fn panicked; every caller re-raises it
+	done     atomic.Bool
+	ch       chan struct{}
+	value    any
+	err      error
+	panic    any
+	canceled bool
 }
 
 // WithScope returns a context that memoizes once-wrapped calls. Install it
@@ -51,7 +54,7 @@ func WithScope(ctx context.Context) context.Context {
 	if _, ok := ctx.Value(scopeKey{}).(*scope); ok {
 		return ctx
 	}
-	return context.WithValue(ctx, scopeKey{}, &scope{entries: map[any]*entry{}})
+	return context.WithValue(ctx, scopeKey{}, &scope{})
 }
 
 // HasScope reports whether ctx memoizes once-wrapped calls.
@@ -60,13 +63,8 @@ func HasScope(ctx context.Context) bool {
 	return ok
 }
 
-// id names one wrapped function. It is never empty, so each new one has an
-// address of its own.
 type id struct{ _ byte }
 
-// key identifies one wrapped function, optionally with the argument of an
-// OnceFor call. The pointer makes every wrapped function distinct even
-// when two of them share a type.
 type key struct {
 	fn *id
 	k  any
@@ -107,37 +105,89 @@ func OnceFor[K comparable, T any](fn func(ctx context.Context, k K) (T, error)) 
 	}
 }
 
+func (s *scope) get(k any) *entry {
+	s.mu.RLock()
+	e := s.entries[k]
+	s.mu.RUnlock()
+	return e
+}
+
+func (s *scope) deleteIfSame(k any, e *entry) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.entries[k] == e {
+		delete(s.entries, k)
+	}
+}
+
+func finishResult(e *entry) (any, error) {
+	if e.panic != nil {
+		panic(e.panic)
+	}
+	return e.value, e.err
+}
+
 // memo returns the scope's result for k, running fn once to produce it.
 // Without a scope fn runs on every call.
-func memo(ctx context.Context, k key, fn func(context.Context) (any, error)) (value any, err error) {
+func memo(ctx context.Context, k key, fn func(context.Context) (any, error)) (any, error) {
 	s, ok := ctx.Value(scopeKey{}).(*scope)
 	if !ok {
 		return fn(ctx)
 	}
 
-	s.mu.Lock()
-	e, running := s.entries[k]
-	if !running {
-		e = &entry{done: make(chan struct{})}
-		s.entries[k] = e
-	}
-	s.mu.Unlock()
-
-	if running {
-		select {
-		case <-e.done:
-			if e.panic != nil {
-				panic(e.panic)
+	for {
+		if e := s.get(k); e != nil && e.done.Load() {
+			if e.canceled {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				// Concurrent cleanup in flight; spin past slow path to retry cleanly.
+			} else {
+				return finishResult(e)
 			}
-			return e.value, e.err
+		}
+
+		s.mu.Lock()
+		e, exists := s.entries[k]
+		if !exists {
+			if s.entries == nil {
+				s.entries = make(map[any]*entry)
+			}
+			e = &entry{ch: make(chan struct{})}
+			s.entries[k] = e
+		}
+		s.mu.Unlock()
+
+		if !exists {
+			return runLeader(ctx, s, k, e, fn)
+		}
+
+		if e.done.Load() {
+			if e.canceled {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				continue
+			}
+			return finishResult(e)
+		}
+
+		select {
+		case <-e.ch:
+			if e.canceled {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				continue
+			}
+			return finishResult(e)
 		case <-ctx.Done():
-			// The first caller may never finish (it may be waiting on us,
-			// or on a context of its own); a caller that is itself done
-			// stops waiting rather than blocking forever.
 			return nil, ctx.Err()
 		}
 	}
+}
 
+func runLeader(ctx context.Context, s *scope, k key, e *entry, fn func(context.Context) (any, error)) (any, error) {
 	completed := false
 	defer func() {
 		p := recover()
@@ -147,12 +197,9 @@ func memo(ctx context.Context, k key, fn func(context.Context) (any, error)) (va
 			} else {
 				e.err = errors.New("once: caller terminated abnormally")
 			}
-			s.mu.Lock()
-			if s.entries[k] == e {
-				delete(s.entries, k)
-			}
-			s.mu.Unlock()
-			close(e.done)
+			s.deleteIfSame(k, e)
+			e.done.Store(true)
+			close(e.ch)
 			if p != nil {
 				panic(p)
 			}
@@ -162,13 +209,10 @@ func memo(ctx context.Context, k key, fn func(context.Context) (any, error)) (va
 	e.value, e.err = fn(ctx)
 	completed = true
 	if ctx.Err() != nil && e.err != nil && (errors.Is(e.err, context.Canceled) || errors.Is(e.err, context.DeadlineExceeded)) {
-		// Caller cancellation must not poison subsequent callers with live contexts.
-		s.mu.Lock()
-		if s.entries[k] == e {
-			delete(s.entries, k)
-		}
-		s.mu.Unlock()
+		e.canceled = true
+		s.deleteIfSame(k, e)
 	}
-	close(e.done)
+	e.done.Store(true)
+	close(e.ch)
 	return e.value, e.err
 }

@@ -1,4 +1,4 @@
-package task
+package task_test
 
 import (
 	"context"
@@ -9,17 +9,18 @@ import (
 	"time"
 
 	"github.com/smallnest/matex/pkg/core/db"
+	"github.com/smallnest/matex/pkg/core/task"
 )
 
 func TestBackgroundRunsDetached(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	Background(ctx, func(ctx context.Context) error {
+	task.Background(ctx, func(ctx context.Context) error {
 		time.Sleep(20 * time.Millisecond)
 		done <- ctx.Err()
 		return nil
 	})
-	cancel() // the request ends; the background work must not be cut short
+	cancel()
 
 	select {
 	case err := <-done:
@@ -33,7 +34,7 @@ func TestBackgroundRunsDetached(t *testing.T) {
 
 func TestBackgroundRecoversPanic(t *testing.T) {
 	done := make(chan struct{})
-	Background(context.Background(), func(context.Context) error {
+	task.Background(context.Background(), func(context.Context) error {
 		defer close(done)
 		panic("boom")
 	})
@@ -61,8 +62,7 @@ func TestBackgroundInsideTxWaitsForCommit(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		Background(ctx, func(ctx context.Context) error {
-			// The row is visible to a pool query only after the commit.
+		task.Background(ctx, func(ctx context.Context) error {
 			n, err := d.QueryScalar[int](ctx, `SELECT COUNT(*) FROM t`)
 			if err == nil {
 				ran <- n
@@ -95,7 +95,7 @@ func TestBackgroundInsideTxDroppedOnRollback(t *testing.T) {
 	ran := make(chan struct{}, 1)
 	boom := errors.New("boom")
 	err = d.WithTx(ctx, func(ctx context.Context, tx *db.Tx) error {
-		Background(ctx, func(context.Context) error { ran <- struct{}{}; return nil })
+		task.Background(ctx, func(context.Context) error { ran <- struct{}{}; return nil })
 		return boom
 	})
 	if !errors.Is(err, boom) {
@@ -109,7 +109,7 @@ func TestBackgroundInsideTxDroppedOnRollback(t *testing.T) {
 }
 
 func TestDrainerWaits(t *testing.T) {
-	var d Drainer
+	var d task.Drainer
 	var n atomic.Int32
 	for range 5 {
 		d.Go(context.Background(), func(context.Context) error {
@@ -136,9 +136,8 @@ func TestDrainerWaits(t *testing.T) {
 }
 
 func TestDrainerConcurrentGoAndWait(t *testing.T) {
-	var d Drainer
+	var d task.Drainer
 	var done atomic.Int32
-	// Rapid cycles of Go overlapping with Wait must never panic on WaitGroup reuse.
 	for range 20 {
 		d.Go(context.Background(), func(context.Context) error {
 			time.Sleep(time.Millisecond)

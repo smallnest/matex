@@ -76,8 +76,8 @@ func TestTraceIDStillWorksWithoutTracing(t *testing.T) {
 		if id == "" {
 			t.Fatal("no correlation id generated")
 		}
-		if strings.Contains(id, "-") || len(id) != 8 {
-			t.Fatalf("generated id %q does not look like the short request id", id)
+		if strings.Contains(id, "-") || len(id) != 32 {
+			t.Fatalf("generated id %q does not look like a 128-bit hex request id", id)
 		}
 		if !strings.Contains(resp.Body.String(), id) {
 			t.Fatalf("handler and response disagree: %s vs %q", resp.Body.String(), id)

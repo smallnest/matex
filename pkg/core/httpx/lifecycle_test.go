@@ -53,16 +53,14 @@ func TestClientDisconnectIsNotReportedAsTimeout(t *testing.T) {
 	}
 }
 
-func TestTimedOutHandlerKeepsRunningToCompletion(t *testing.T) {
+func TestTimedOutHandlerReturns504Synchronously(t *testing.T) {
 	s := newTestServer(t, Config{Timeout: 50 * time.Millisecond})
-	finished := make(chan struct{}, 1)
-	s.Handle("GET", "/x", func(ctx context.Context, _ *http.Request) (any, error) {
-		// A handler that ignores cancellation (e.g. blocked on a driver
-		// call) still records its effect after the 504 was sent.
+	var finished bool
+	s.Handle("GET", "/x", func(ctx context.Context, r *http.Request) (any, error) {
 		<-ctx.Done()
-		time.Sleep(100 * time.Millisecond)
-		finished <- struct{}{}
-		return "effect recorded", nil
+		_ = r.Method // synchronous execution prevents post-timeout Request data race
+		finished = true
+		return nil, ctx.Err()
 	})
 
 	rec := httptest.NewRecorder()
@@ -70,10 +68,8 @@ func TestTimedOutHandlerKeepsRunningToCompletion(t *testing.T) {
 	if rec.Code != http.StatusGatewayTimeout {
 		t.Fatalf("code = %d, want 504", rec.Code)
 	}
-	select {
-	case <-finished:
-	case <-time.After(2 * time.Second):
-		t.Fatal("handler was killed before it could finish")
+	if !finished {
+		t.Fatal("handler did not complete before ServeHTTP returned")
 	}
 }
 

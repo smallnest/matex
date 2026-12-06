@@ -3,34 +3,23 @@ package queue
 import (
 	"context"
 	"errors"
-	"fmt"
 	"runtime/debug"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/smallnest/matex/pkg/core/db"
+	"github.com/smallnest/matex/pkg/core/id"
 	"github.com/smallnest/matex/pkg/core/jsonx"
 	"github.com/smallnest/matex/pkg/core/obs"
 )
 
-// WorkerOptions configures Work and RunOnce.
+// WorkerOptions configures queue polling, concurrency, and lifecycle.
 type WorkerOptions struct {
-	// Queues are polled in order; the first queue with a due job wins.
-	// Empty means []string{DefaultQueue}.
-	Queues []string
-	// Concurrency is how many jobs one Work call runs at once. Zero means 1.
+	Queues      []string
 	Concurrency int
-	// Sleep is the pause after a pass that found nothing. Zero means 1s.
-	Sleep time.Duration
-	// StopOnError makes Work return when claiming or settling a job fails
-	// (the database is down, for instance). By default such an error is
-	// logged and the worker keeps polling: a job's own error never stops
-	// it.
+	Sleep       time.Duration
+	Once        bool
 	StopOnError bool
-	// Once makes RunOnce claim at most one job per listed queue instead
-	// of draining them.
-	Once bool
 }
 
 func (o WorkerOptions) queues() []string {
@@ -41,42 +30,41 @@ func (o WorkerOptions) queues() []string {
 }
 
 func (o WorkerOptions) sleep() time.Duration {
-	if o.Sleep <= 0 {
-		return time.Second
+	if o.Sleep > 0 {
+		return o.Sleep
 	}
-	return o.Sleep
+	return 250 * time.Millisecond
 }
 
-// Work runs jobs claimed from opts.Queues until ctx is cancelled, then
-// returns nil. On cancellation jobs in progress get their contexts
-// cancelled and Work waits for them; a job that ignores its context keeps
-// Work waiting, so give work on the queue a timeout to bound that.
+// Work polls configured queues across Concurrency workers until ctx cancels or a
+// fatal store error occurs with StopOnError set.
 func (q *Queue) Work(ctx context.Context, opts WorkerOptions) error {
 	n := opts.Concurrency
 	if n <= 0 {
 		n = 1
 	}
+	if n == 1 {
+		return q.loop(ctx, opts)
+	}
 	wctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	var (
-		errOnce  sync.Once
+		wg       sync.WaitGroup
+		mu       sync.Mutex
 		firstErr error
 	)
-	recordErr := func(err error) {
-		errOnce.Do(func() {
-			firstErr = err
-			cancel()
-		})
-	}
-
-	var wg sync.WaitGroup
 	for range n {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := q.loop(wctx, opts); err != nil {
-				recordErr(err)
+			if err := q.loop(wctx, opts); err != nil && !errors.Is(err, context.Canceled) {
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = err
+					cancel()
+				}
+				mu.Unlock()
 			}
 		}()
 	}
@@ -85,93 +73,77 @@ func (q *Queue) Work(ctx context.Context, opts WorkerOptions) error {
 }
 
 func (q *Queue) loop(ctx context.Context, opts WorkerOptions) error {
-	for ctx.Err() == nil {
-		job, err := q.claim(ctx, opts.queues())
+	sleep := opts.sleep()
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		n, err := q.RunOnce(ctx, opts)
 		if err != nil {
-			if ctx.Err() != nil {
-				return nil
+			if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+				return ctx.Err()
 			}
-			obs.Error(ctx, "queue: claim failed", "err", err)
 			if opts.StopOnError {
 				return err
 			}
+			obs.Error(ctx, "queue worker poll error", "err", err)
 		}
-		if job == nil {
-			select {
-			case <-ctx.Done():
-				return nil
-			case <-time.After(opts.sleep()):
-			}
+		if opts.Once {
+			return err
+		}
+		if n > 0 {
 			continue
 		}
-		if err := q.settleJob(ctx, *job); err != nil {
-			obs.Error(ctx, "queue: settle failed", "id", job.ID, "name", job.Name, "err", err)
-			if opts.StopOnError {
-				return err
-			}
+		t := time.NewTimer(sleep)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		case <-t.C:
 		}
 	}
-	return nil
 }
 
-// RunOnce makes one pass over opts.Queues and returns how many jobs it
-// finished. Unless opts.Once is set, it drains the queues: it claims until
-// nothing is due, so a job released for retry with no backoff runs again in
-// the same call (until its tries run out). A job that was left to retry counts as finished: it
-// was processed, just not successfully. opts.Concurrency is ignored.
+// RunOnce claims and executes due jobs across configured queues.
 func (q *Queue) RunOnce(ctx context.Context, opts WorkerOptions) (int, error) {
-	n := 0
-	_, err := q.RunOnceWith(ctx, opts, func(ReservedJob, error) { n++ })
-	return n, err
+	return q.RunOnceWith(ctx, opts, nil)
 }
 
-// RunOnceWith is RunOnce and reports each finished job and its outcome
-// (the attempt's error, or nil on success for every attempt) in completion
-// order.
+// RunOnceWith runs due jobs like RunOnce and notifies done after each attempt.
 func (q *Queue) RunOnceWith(ctx context.Context, opts WorkerOptions, done func(ReservedJob, error)) (int, error) {
-	n := 0
-	if opts.Once {
-		now := q.now()
-		for _, qname := range opts.queues() {
-			job, err := q.claimFrom(ctx, qname, now)
-			if err != nil {
-				return n, err
+	queues := opts.queues()
+	total := 0
+	for {
+		claimedInPass := 0
+		for _, queueName := range queues {
+			if ctx.Err() != nil {
+				return total, nil
 			}
-			if job == nil {
+			row, err := q.claimFrom(ctx, queueName, q.now(ctx))
+			if err != nil {
+				return total, err
+			}
+			if row == nil {
 				continue
 			}
-			attemptErr, settleErr := q.attempt(ctx, *job)
-			if settleErr != nil {
-				return n, settleErr
-			}
-			n++
+			claimedInPass++
+			total++
+			attemptErr, err := q.attemptRow(ctx, *row)
 			if done != nil {
-				done(*job, attemptErr)
+				done(row.toReserved(), attemptErr)
+			}
+			if err != nil {
+				return total, err
 			}
 		}
-		return n, nil
-	}
-	for {
-		job, err := q.claim(ctx, opts.queues())
-		if err != nil {
-			return n, err
-		}
-		if job == nil {
-			return n, nil
-		}
-		attemptErr, settleErr := q.attempt(ctx, *job)
-		if settleErr != nil {
-			return n, settleErr
-		}
-		n++
-		if done != nil {
-			done(*job, attemptErr)
+		if opts.Once || claimedInPass == 0 {
+			return total, nil
 		}
 	}
 }
 
-// dueRow is the row fields a claim needs.
-// dueRow matches claimRowSQL; see failedRow on db tags.
+const dueRowCols = `id, queue, name, payload, attempts, timeout, tries, backoff, max_exceptions, batch_id`
+
 type dueRow struct {
 	ID            string  `db:"id"`
 	Queue         string  `db:"queue"`
@@ -185,242 +157,229 @@ type dueRow struct {
 	BatchID       *string `db:"batch_id"`
 }
 
-// claim returns one due job from the first queue that has one, with
-// Attempts already incremented, or nil. The SELECT names the row and the
-// UPDATE re-checks every condition, so when several workers pick the same
-// row only the first UPDATE matches.
-func (q *Queue) claim(ctx context.Context, queues []string) (*ReservedJob, error) {
-	now := q.now()
-	for _, name := range queues {
-		row, err := q.claimFrom(ctx, name, now)
-		if err != nil || row != nil {
-			return row, err
-		}
+func (r dueRow) options() Options {
+	backoff, _ := parseBackoff(r.Backoff)
+	return Options{
+		Queue:         r.Queue,
+		Timeout:       time.Duration(r.Timeout),
+		Tries:         r.Tries,
+		Backoff:       backoff,
+		MaxExceptions: r.MaxExceptions,
 	}
-	return nil, nil
 }
 
-// claimSQL finds the oldest due row; FOR UPDATE SKIP LOCKED lets concurrent
-// PostgreSQL and MySQL workers skip already-locked rows instead of stalling or
-// colliding. SQLite has no FOR UPDATE and serializes writers cleanly.
-const claimSQL = `SELECT id, queue, attempts FROM jobs
-	WHERE queue = ? AND available_at <= ? AND (expires_at IS NULL OR expires_at <= ?)
-	ORDER BY available_at, id LIMIT 1 FOR UPDATE SKIP LOCKED`
-
-const claimSQLite = `SELECT id, queue, attempts FROM jobs
-	WHERE queue = ? AND available_at <= ? AND (expires_at IS NULL OR expires_at <= ?)
-	ORDER BY available_at, id LIMIT 1`
-
-const claimRowSQL = `SELECT id, queue, name, payload, attempts, timeout, tries, backoff, max_exceptions, batch_id
-	FROM jobs WHERE id = ? AND queue = ? AND attempts = ?`
-
-func (q *Queue) claimFrom(ctx context.Context, queue string, now time.Time) (*ReservedJob, error) {
-	sel := claimSQL
-	if q.db.Driver() == db.SQLite {
-		sel = claimSQLite
+func (r dueRow) toReserved() ReservedJob {
+	return ReservedJob{
+		ID:       r.ID,
+		Queue:    r.Queue,
+		Name:     r.Name,
+		Payload:  jsonx.Value(r.Payload),
+		Attempts: r.Attempts,
+		BatchID:  deref(r.BatchID),
+		Options:  r.options(),
 	}
-	const maxClaimRetries = 5
-	for range maxClaimRetries {
-		var (
-			job       *ReservedJob
-			contended bool
+}
+
+const (
+	claimPGSQL = `UPDATE jobs
+		SET attempts = attempts + 1,
+		    reserved_at = ?,
+		    expires_at = CASE WHEN timeout > ? THEN ? + timeout ELSE ? END,
+		    status = 'reserved'
+		WHERE id = (
+			SELECT id FROM jobs
+			WHERE queue = ? AND ((status = 'pending' AND available_at <= ?) OR (status = 'reserved' AND expires_at < ?))
+			ORDER BY available_at ASC, id ASC LIMIT 1 FOR UPDATE SKIP LOCKED
 		)
+		RETURNING ` + dueRowCols
+
+	claimSQLite = `UPDATE jobs
+		SET attempts = attempts + 1,
+		    reserved_at = ?,
+		    expires_at = CASE WHEN timeout > ? THEN ? + timeout ELSE ? END,
+		    status = 'reserved'
+		WHERE id = (
+			SELECT id FROM jobs
+			WHERE queue = ? AND ((status = 'pending' AND available_at <= ?) OR (status = 'reserved' AND expires_at < ?))
+			ORDER BY available_at ASC, id ASC LIMIT 1
+		)
+		RETURNING ` + dueRowCols
+
+	claimMySQLSelect = `SELECT ` + dueRowCols + ` FROM jobs
+		WHERE queue = ? AND ((status = 'pending' AND available_at <= ?) OR (status = 'reserved' AND expires_at < ?))
+		ORDER BY available_at ASC, id ASC LIMIT 1 FOR UPDATE SKIP LOCKED`
+)
+
+func (q *Queue) claimFrom(ctx context.Context, queue string, now time.Time) (*dueRow, error) {
+	nowNano := now.UnixNano()
+	lease := int64(q.lease())
+	leaseEnd := now.Add(q.lease()).UnixNano()
+
+	if q.db.Driver() == db.MySQL {
+		var claimed *dueRow
 		err := q.db.WithTx(ctx, func(ctx context.Context, tx *db.Tx) error {
-			cand, err := tx.QueryOne[struct {
-				ID       string
-				Attempts int
-			}](ctx, sel, queue, now.UnixNano(), now.UnixNano())
+			row, err := tx.QueryOne[dueRow](ctx, claimMySQLSelect, queue, nowNano, nowNano)
 			if errors.Is(err, db.ErrNoRow) {
 				return nil
 			}
 			if err != nil {
 				return err
 			}
-			res, err := tx.Exec(ctx, `UPDATE jobs SET attempts = attempts + 1, reserved_at = ?, expires_at = ?, status = 'reserved'
-				WHERE id = ? AND attempts = ? AND available_at <= ? AND (expires_at IS NULL OR expires_at <= ?)`,
-				now.UnixNano(), now.Add(q.lease()).UnixNano(), cand.ID, cand.Attempts, now.UnixNano(), now.UnixNano())
-			if err != nil {
+			exp := leaseEnd
+			if row.Timeout > lease {
+				exp = nowNano + row.Timeout
+			}
+			if _, err := tx.Exec(ctx,
+				`UPDATE jobs SET attempts = attempts + 1, reserved_at = ?, expires_at = ?, status = 'reserved' WHERE id = ?`,
+				nowNano, exp, row.ID); err != nil {
 				return err
 			}
-			if n, err := res.RowsAffected(); err != nil || n == 0 {
-				contended = true
-				return nil
-			}
-			r, err := tx.QueryOne[dueRow](ctx, claimRowSQL, cand.ID, queue, cand.Attempts+1)
-			if errors.Is(err, db.ErrNoRow) {
-				return fmt.Errorf("queue: job %s vanished after its claim", cand.ID)
-			}
-			if err != nil {
-				return err
-			}
-			job = &ReservedJob{ID: r.ID, Name: r.Name, Queue: r.Queue, Attempts: r.Attempts, Status: StatusReserved}
+			row.Attempts++
+			claimed = row
 			return nil
 		})
 		if err != nil {
 			return nil, wrap("claim", err)
 		}
-		if contended {
-			continue
-		}
-		return job, nil
-	}
-	return nil, nil
-}
-
-// attempt runs one claimed job and records its outcome. attemptErr is the
-// error Handle returned (nil on success); err is a failure to record the
-// outcome, which the caller logs.
-func (q *Queue) attempt(ctx context.Context, job ReservedJob) (attemptErr, err error) {
-	row, err := q.db.QueryOne[dueRow](ctx, claimRowSQL, job.ID, job.Queue, job.Attempts)
-	if err != nil {
-		return nil, wrap("load", err)
-	}
-	timeout := time.Duration(row.Timeout)
-	backoff, err := parseBackoff(row.Backoff)
-	if err != nil {
-		return nil, err
-	}
-	opts := Options{Queue: row.Queue, Tries: row.Tries, Backoff: backoff, Timeout: timeout, MaxExceptions: row.MaxExceptions}
-
-	// Extend the lease to cover the timeout, then a whole lease more: a
-	// long attempt is never stolen, and a worker that dies mid-attempt
-	// leaves the job claimable again after Lease.
-	if timeout > 0 {
-		if _, err := q.db.Exec(ctx, `UPDATE jobs SET expires_at = ? WHERE id = ? AND attempts = ?`,
-			q.now().Add(timeout+q.lease()).UnixNano(), job.ID, job.Attempts); err != nil {
-			return nil, wrap("extend claim", err)
-		}
+		return claimed, nil
 	}
 
-	attemptErr = q.run(ctx, row.Name, jsonx.Value(row.Payload), opts)
-
-	if attemptErr == nil {
-		res, err := q.db.Exec(ctx, `DELETE FROM jobs WHERE id = ? AND attempts = ?`, job.ID, job.Attempts)
-		if err != nil {
-			return nil, wrap("complete", err)
-		}
-		if n, err := res.RowsAffected(); err == nil && n > 0 {
-			q.settleBatch(ctx, deref(row.BatchID), "")
-		}
+	stmt := claimPGSQL
+	if q.db.Driver() == db.SQLite {
+		stmt = claimSQLite
+	}
+	row, err := q.db.QueryOne[dueRow](ctx, stmt, nowNano, lease, nowNano, leaseEnd, queue, nowNano, nowNano)
+	if errors.Is(err, db.ErrNoRow) {
 		return nil, nil
 	}
+	if err != nil {
+		return nil, wrap("claim", err)
+	}
+	return row, nil
+}
 
-	if job.Attempts >= opts.Tries || opts.maxExceptionsReached(job.Attempts) {
-		failed, err := q.fail(ctx, *row, job.Attempts, attemptErr)
-		if err != nil {
-			return attemptErr, err
-		}
-		if failed {
-			q.runFailed(ctx, row.Name, jsonx.Value(row.Payload), opts, attemptErr)
-			q.settleBatch(ctx, deref(row.BatchID), job.ID)
-		}
-		return attemptErr, nil
+func (q *Queue) attemptRow(ctx context.Context, row dueRow) (attemptErr, err error) {
+	opts := row.options()
+	runCtx, cancel := withAttemptContext(ctx, opts.Timeout)
+	defer cancel()
+
+	attemptErr = attemptError(runCtx, q.runJob(runCtx, row.Name, jsonx.Value(row.Payload), opts))
+	if attemptErr == nil {
+		return nil, q.completeRow(ctx, row)
 	}
 
-	next := q.now().Add(max(opts.backoffFor(job.Attempts), 0))
-	if _, err := q.db.Exec(ctx, `UPDATE jobs SET available_at = ?, status = 'pending', expires_at = NULL
-		WHERE id = ? AND attempts = ?`, next.UnixNano(), job.ID, job.Attempts); err != nil {
-		return attemptErr, wrap("release", err)
+	// Graceful worker shutdown (not a per-job TimeoutError) releases the row back to pending
+	// without consuming one of the job's limited retry attempts.
+	var te *TimeoutError
+	if ctx.Err() != nil && !errors.As(attemptErr, &te) {
+		sctx, scancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer scancel()
+		_, rerr := q.db.Exec(sctx,
+			`UPDATE jobs SET status = 'pending', reserved_at = NULL, expires_at = NULL, attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END WHERE id = ? AND status = 'reserved' AND attempts = ?`,
+			row.ID, row.Attempts)
+		return attemptErr, wrap("release on shutdown", rerr)
 	}
-	obs.Warn(ctx, "queue: job failed, will retry", "id", job.ID, "name", row.Name, "attempt", job.Attempts, "of", opts.Tries, "retry_at", next, "err", attemptErr)
+
+	retryable := (opts.Tries == 0 || row.Attempts < opts.Tries) && !opts.maxExceptionsReached(row.Attempts)
+	if retryable {
+		nextAt := q.now(ctx).Add(opts.backoffFor(row.Attempts)).UnixNano()
+		_, rerr := q.db.Exec(ctx,
+			`UPDATE jobs SET status = 'pending', available_at = ?, reserved_at = NULL, expires_at = NULL WHERE id = ? AND status = 'reserved' AND attempts = ?`,
+			nextAt, row.ID, row.Attempts)
+		return attemptErr, wrap("release", rerr)
+	}
+
+	failed, ferr := q.failRow(ctx, row, attemptErr)
+	if ferr != nil {
+		return attemptErr, ferr
+	}
+	if failed {
+		if bid := deref(row.BatchID); bid != "" {
+			q.settleBatch(ctx, bid, row.ID)
+		}
+		q.runFailedHook(ctx, row.Name, jsonx.Value(row.Payload), opts, attemptErr)
+	}
 	return attemptErr, nil
 }
 
-// settleJob is the Work loop's version of attempt: same steps, errors
-// returned for the loop to act on.
-func (q *Queue) settleJob(ctx context.Context, job ReservedJob) error {
-	_, err := q.attempt(ctx, job)
-	return err
-}
-
-// run resolves the job by name, decodes it and calls Handle, recovering a
-// panic into an error.
-func (q *Queue) run(ctx context.Context, name string, payload jsonx.Value, opts Options) error {
-	job, err := q.resolve(name, payload)
-	if err != nil {
-		return err
+func (q *Queue) completeRow(ctx context.Context, row dueRow) error {
+	if ctx.Err() != nil {
+		sctx, scancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer scancel()
+		ctx = sctx
 	}
-	ctx, cancel := withAttemptContext(ctx, opts.Timeout)
-	defer cancel()
-	if err := safeCall(ctx, func(ctx context.Context) error { return job.Handle(ctx) }); err != nil {
-		return attemptError(ctx, err)
+	res, err := q.db.Exec(ctx,
+		`DELETE FROM jobs WHERE id = ? AND status = 'reserved' AND attempts = ?`,
+		row.ID, row.Attempts)
+	if err != nil {
+		return wrap("complete", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n == 0 {
+		return wrap("complete", err)
+	}
+	if bid := deref(row.BatchID); bid != "" {
+		q.settleBatch(ctx, bid, "")
 	}
 	return nil
 }
 
-// runFailed calls the job's Failed method, if it has one.
-func (q *Queue) runFailed(ctx context.Context, name string, payload jsonx.Value, opts Options, cause error) {
-	job, err := q.resolve(name, payload)
+func (q *Queue) runJob(ctx context.Context, name string, payload jsonx.Value, opts Options) error {
+	j, err := q.resolve(name, payload)
+	if err != nil {
+		return err
+	}
+	return safeCall(ctx, j.Handle)
+}
+
+func (q *Queue) runFailedHook(ctx context.Context, name string, payload jsonx.Value, opts Options, cause error) {
+	j, err := q.resolve(name, payload)
 	if err != nil {
 		return
 	}
-	f, ok := job.(Failer)
+	f, ok := j.(Failer)
 	if !ok {
 		return
 	}
-	// The failure must be recorded even when the worker is shutting down
-	// or the attempt's deadline has passed, while preserving trace context.
-	ctx, cancel := withAttemptContext(context.WithoutCancel(ctx), opts.Timeout)
+	hctx := context.WithoutCancel(ctx)
+	var cancel context.CancelFunc = func() {}
+	if opts.Timeout > 0 {
+		hctx, cancel = withAttemptContext(hctx, opts.Timeout)
+	}
 	defer cancel()
-	if err := safeCall(ctx, func(ctx context.Context) error { return f.Failed(ctx, cause) }); err != nil {
-		obs.Error(ctx, "queue: Failed hook failed", "job", name, "err", err)
+	if err := safeCall(hctx, func(c context.Context) error { return f.Failed(c, cause) }); err != nil {
+		obs.Error(hctx, "queue Failed hook error", "job", name, "err", err)
 	}
 }
 
-var lastFailedID atomic.Int64
-
-func nextFailedID(now time.Time) int64 {
-	cand := max(now.UnixNano(), 1)
-	for {
-		prev := lastFailedID.Load()
-		next := cand
-		if prev >= next {
-			next = prev + 1
-		}
-		if lastFailedID.CompareAndSwap(prev, next) {
-			return next
-		}
-	}
-}
-
-// fail moves the row to failed_jobs and deletes it, in one transaction.
-// failed is false when the row no longer belonged to this attempt.
-func (q *Queue) fail(ctx context.Context, row dueRow, attempts int, cause error) (failed bool, err error) {
-	exception := cause.Error()
+func (q *Queue) failRow(ctx context.Context, row dueRow, cause error) (bool, error) {
+	now := q.now(ctx)
+	exc := cause.Error()
 	var pe *PanicError
-	if errors.As(cause, &pe) {
-		exception = fmt.Sprintf("%s\n\n%s", pe.Error(), pe.Stack)
+	if errors.As(cause, &pe) && len(pe.Stack) > 0 {
+		exc += "\n" + string(pe.Stack)
 	}
-	err = q.db.WithTx(ctx, func(ctx context.Context, tx *db.Tx) error {
-		// Only if this attempt still owns the row: a worker whose claim
-		// was stolen must not fail a job another worker is running.
-		res, err := tx.Exec(ctx, `DELETE FROM jobs WHERE id = ? AND attempts = ?`, row.ID, attempts)
+	var deleted bool
+	err := q.db.WithTx(ctx, func(ctx context.Context, tx *db.Tx) error {
+		res, err := tx.Exec(ctx,
+			`DELETE FROM jobs WHERE id = ? AND status = 'reserved' AND attempts = ?`,
+			row.ID, row.Attempts)
 		if err != nil {
 			return err
 		}
-		if n, err := res.RowsAffected(); err != nil || n == 0 {
-			return nil
+		n, err := res.RowsAffected()
+		if err != nil || n == 0 {
+			return err
 		}
-		failed = true
-		now := q.now()
-		id := nextFailedID(now)
-		_, err = tx.Exec(ctx, `INSERT INTO failed_jobs (id, job_id, queue, name, payload, exception, attempts, failed_at, batch_id, timeout, tries, backoff, max_exceptions)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-			id, row.ID, row.Queue, row.Name, row.Payload, exception, attempts, now.UnixNano(),
-			row.BatchID, row.Timeout, row.Tries, row.Backoff, row.MaxExceptions)
+		deleted = true
+		_, err = tx.Exec(ctx, `INSERT INTO failed_jobs (`+failedCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			id.NewCompactAt(now), row.ID, row.Queue, row.Name, row.Payload, exc, row.Attempts, now.UnixNano(),
+			deref(row.BatchID), row.Timeout, row.Tries, row.Backoff, row.MaxExceptions)
 		return err
 	})
-	if err != nil {
-		return false, wrap("record failure", err)
-	}
-	if failed {
-		obs.Error(ctx, "queue: job failed permanently", "id", row.ID, "name", row.Name, "queue", row.Queue, "attempts", attempts, "err", cause)
-	}
-	return failed, nil
+	return deleted, wrap("fail", err)
 }
 
-// withAttemptContext bounds ctx by timeout; the cancel function is a
-// no-op when the timeout is zero.
 func withAttemptContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
 	if timeout <= 0 {
 		return ctx, func() {}
@@ -428,23 +387,12 @@ func withAttemptContext(ctx context.Context, timeout time.Duration) (context.Con
 	return context.WithTimeoutCause(ctx, timeout, &TimeoutError{Timeout: timeout})
 }
 
-func deref(s *string) string {
-	if s == nil {
-		return ""
-	}
-	return *s
-}
-
-// safeCall runs fn and turns a panic into a *PanicError.
-// attemptError is the error recorded for a failed attempt. A job that
-// fails because its context ended is recorded as the context's own cause
-// (a *TimeoutError for an expired timeout), which says more than the
-// context's generic error.
 func attemptError(ctx context.Context, err error) error {
-	c := context.Cause(ctx)
-	if c != nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) &&
-		!errors.Is(c, context.Canceled) {
-		return c
+	if err == nil {
+		return nil
+	}
+	if cause := context.Cause(ctx); cause != nil && errors.Is(err, ctx.Err()) {
+		return cause
 	}
 	return err
 }

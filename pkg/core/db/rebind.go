@@ -1,109 +1,162 @@
 package db
 
-import "strings"
+import (
+	"strconv"
+	"strings"
+)
 
-// rebind rewrites "?" placeholders to "$1".."$n" for PostgreSQL. MySQL and
-// SQLite use "?" natively, so the query is returned unchanged. Quoted
-// strings and comments are skipped, and "??" escapes a literal "?" (for
-// Postgres's JSON `?` operator, e.g. `data ?? 'key'`).
-//
-// Keeping one placeholder style ("?") across drivers means business SQL is
-// portable; only the driver-specific bits (DDL types, upsert syntax) need
-// care.
-func rebind(driver Driver, query string) string {
-	if driver != Postgres {
+// rebind translates portable `?` placeholders into PostgreSQL `$1, $2, ...`.
+// It leaves `?` inside string literals, Postgres E'...' strings, dollar-quoted
+// blocks ($tag$...$tag$), quoted identifiers, SQL comments, and JSONB operators
+// (??, ?|, ?&) untouched.
+func rebind(d Driver, query string) string {
+	if d != Postgres || !strings.ContainsRune(query, '?') {
 		return query
 	}
 	return dollar(query)
 }
 
-func dollar(query string) string {
-	// Fast path: nothing to rewrite.
-	if !strings.ContainsRune(query, '?') {
-		return query
-	}
+func dollar(q string) string {
 	var b strings.Builder
-	b.Grow(len(query) + 8)
+	b.Grow(len(q) + 16)
+	last := 0
 	n := 0
-	for i := 0; i < len(query); i++ {
-		switch c := query[i]; c {
-		case '\'', '"', '`':
-			// Copy the quoted run verbatim (handles doubled-quote escapes).
-			b.WriteByte(c)
-			i++
-			for i < len(query) {
-				if query[i] == c {
-					if i+1 < len(query) && query[i+1] == c { // doubled escape
-						b.WriteByte(query[i])
-						b.WriteByte(query[i+1])
-						i += 2
-						continue
-					}
-					b.WriteByte(query[i])
-					break
-				}
-				b.WriteByte(query[i])
+
+	for i := 0; i < len(q); {
+		ch := q[i]
+		switch {
+		case (ch == 'E' || ch == 'e') && i+1 < len(q) && q[i+1] == '\'':
+			i = skipPostgresEString(q, i+2)
+
+		case ch == '\'':
+			i = skipQuoted(q, i+1, '\'')
+
+		case ch == '"':
+			i = skipQuoted(q, i+1, '"')
+
+		case ch == '$':
+			if end, ok := skipDollarQuoted(q, i); ok {
+				i = end
+			} else {
 				i++
 			}
-		case '-':
-			if i+1 < len(query) && query[i+1] == '-' { // line comment
-				for i < len(query) && query[i] != '\n' {
-					b.WriteByte(query[i])
-					i++
-				}
-				if i < len(query) {
-					b.WriteByte(query[i]) // newline
-				}
+
+		case ch == '-' && i+1 < len(q) && q[i+1] == '-':
+			if nl := strings.IndexByte(q[i+2:], '\n'); nl >= 0 {
+				i = i + 2 + nl + 1
 			} else {
-				b.WriteByte(c)
+				i = len(q)
 			}
-		case '/':
-			if i+1 < len(query) && query[i+1] == '*' { // block comment
-				b.WriteByte(c)
-				b.WriteByte(query[i+1])
-				i += 2
-				for i < len(query) {
-					if query[i] == '*' && i+1 < len(query) && query[i+1] == '/' {
-						b.WriteByte(query[i])
-						b.WriteByte(query[i+1])
-						i += 2
-						break
-					}
-					b.WriteByte(query[i])
-					i++
+
+		case ch == '/' && i+1 < len(q) && q[i+1] == '*':
+			i = skipBlockComment(q, i+2)
+
+		case ch == '?':
+			if i+1 < len(q) {
+				next := q[i+1]
+				if next == '?' {
+					b.WriteString(q[last : i+1])
+					i += 2
+					last = i
+					continue
 				}
-				i--
-			} else {
-				b.WriteByte(c)
+				if next == '|' || next == '&' {
+					i += 2
+					continue
+				}
 			}
-		case '?':
-			if i+1 < len(query) && query[i+1] == '?' { // "??" -> literal "?"
-				b.WriteByte('?')
-				i++
-				break
-			}
+			b.WriteString(q[last:i])
 			n++
 			b.WriteByte('$')
-			b.WriteString(itoa(n))
+			b.WriteString(strconv.Itoa(n))
+			i++
+			last = i
+
 		default:
-			b.WriteByte(c)
+			i++
 		}
+	}
+	if last < len(q) {
+		b.WriteString(q[last:])
 	}
 	return b.String()
 }
 
-// itoa formats a small positive int without importing strconv's overhead in
-// the hot path.
-func itoa(n int) string {
-	if n < 10 {
-		return string(rune('0' + n))
+func skipQuoted(q string, i int, quote byte) int {
+	for i < len(q) {
+		if q[i] == quote {
+			if i+1 < len(q) && q[i+1] == quote {
+				i += 2
+				continue
+			}
+			return i + 1
+		}
+		i++
 	}
-	var buf [20]byte
-	i := len(buf)
-	for n > 0 {
-		i--
-		buf[i] = byte('0' + n%10)
-		n /= 10
+	return i
+}
+
+func skipPostgresEString(q string, i int) int {
+	for i < len(q) {
+		if q[i] == '\\' && i+1 < len(q) {
+			i += 2
+			continue
+		}
+		if q[i] == '\'' {
+			if i+1 < len(q) && q[i+1] == '\'' {
+				i += 2
+				continue
+			}
+			return i + 1
+		}
+		i++
 	}
-	return string(buf[i:])
+	return i
+}
+
+func skipBlockComment(q string, i int) int {
+	depth := 1
+	for i < len(q) && depth > 0 {
+		if i+1 < len(q) && q[i] == '/' && q[i+1] == '*' {
+			depth++
+			i += 2
+			continue
+		}
+		if i+1 < len(q) && q[i] == '*' && q[i+1] == '/' {
+			depth--
+			i += 2
+			continue
+		}
+		i++
+	}
+	return i
+}
+
+func dollarTag(q string, start int) (string, bool) {
+	if start >= len(q) || q[start] != '$' {
+		return "", false
+	}
+	for i := start + 1; i < len(q); i++ {
+		c := q[i]
+		if c == '$' {
+			return q[start : i+1], true
+		}
+		isWord := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (i > start+1 && c >= '0' && c <= '9')
+		if !isWord {
+			return "", false
+		}
+	}
+	return "", false
+}
+
+func skipDollarQuoted(q string, start int) (int, bool) {
+	tag, ok := dollarTag(q, start)
+	if !ok {
+		return 0, false
+	}
+	rest := q[start+len(tag):]
+	if end := strings.Index(rest, tag); end >= 0 {
+		return start + len(tag) + end + len(tag), true
+	}
+	return len(q), true
 }

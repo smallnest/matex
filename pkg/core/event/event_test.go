@@ -238,3 +238,55 @@ func TestDispatchViaInterfaceValueReachesConcreteListener(t *testing.T) {
 		t.Fatalf("concrete listener got %d, want 77", got)
 	}
 }
+
+func TestDispatchNilAndTypedNilDoesNotPanic(t *testing.T) {
+	bus := New()
+	var called atomic.Bool
+	bus.On(func(context.Context, Auditable) error { called.Store(true); return nil })
+	bus.On(func(context.Context, *OrderPlaced) error { called.Store(true); return nil })
+
+	if err := bus.Dispatch(context.Background(), (*OrderPlaced)(nil)); err != nil {
+		t.Fatal(err)
+	}
+	var anyVal any
+	if err := bus.Dispatch(context.Background(), anyVal); err != nil {
+		t.Fatal(err)
+	}
+	if called.Load() {
+		t.Fatal("nil/typed-nil event should not invoke listeners")
+	}
+}
+
+func TestDispatchInsideTxMatchesAtCommitTime(t *testing.T) {
+	d := openDB(t)
+	bus := New()
+	var ran atomic.Bool
+	cancel := bus.On(func(context.Context, OrderPlaced) error { ran.Store(true); return nil })
+
+	err := d.WithTx(context.Background(), func(ctx context.Context, _ *db.Tx) error {
+		if err := bus.Dispatch(ctx, OrderPlaced{OrderID: 1}); err != nil {
+			return err
+		}
+		cancel()
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ran.Load() {
+		t.Fatal("listener cancelled before commit must not run")
+	}
+}
+
+func BenchmarkDispatch(b *testing.B) {
+	bus := New()
+	bus.On(func(context.Context, OrderPlaced) error { return nil })
+	ctx := context.Background()
+	ev := OrderPlaced{OrderID: 1}
+	b.ReportAllocs()
+	for b.Loop() {
+		if err := bus.Dispatch(ctx, ev); err != nil {
+			b.Fatal(err)
+		}
+	}
+}

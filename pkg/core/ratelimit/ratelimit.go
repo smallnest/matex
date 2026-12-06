@@ -1,17 +1,4 @@
-// Package ratelimit bounds how many requests a caller may make.
-//
-// Two strategies behind one interface:
-//
-//	NewLocal   per-key token bucket in this process — protects one instance
-//	NewRedis   fixed window shared through redis — protects the fleet
-//
-// Wire it into the HTTP layer with the middleware:
-//
-//	srv.Use(ratelimit.Middleware(limiter, ratelimit.ByIP))
-//	srv.Handle("POST", "/api/v1/login", login)
-//
-// A rejected request gets the usual envelope — 429 {"code":42901,…} — and
-// the handler never runs.
+// Package ratelimit implements sharded local token buckets and Redis fixed-window limiters.
 package ratelimit
 
 import (
@@ -28,32 +15,26 @@ import (
 	"github.com/smallnest/matex/pkg/core/redis"
 )
 
-// CodeRateLimited is the business code of a rejected request.
-const CodeRateLimited = 42901
+const (
+	CodeRateLimited  = 42901
+	localShardCount  = 64
+	defaultMaxKeys   = 100_000
+	evictSampleLimit = 16
+)
 
-// Limiter decides whether one more request for key is allowed.
+// Limiter decides whether one more request for key is permitted.
 type Limiter interface {
 	Allow(ctx context.Context, key string) (bool, error)
 }
 
-// KeyFunc derives the limiting key of a request. Returning "" means "do not
-// limit this request".
+// KeyFunc extracts a rate-limit key from an HTTP request. Empty string skips limiting.
 type KeyFunc func(r *http.Request) string
 
 // ---------------------------------------------------------------- local
 
-// Local is a per-key token bucket: each key may burst up to `burst`
-// requests at once and then refills at `rate` per second. A key that has
-// been quiet long enough to refill completely is dropped from memory, so
-// an unbounded key space (client IPs, say) cannot grow the map forever.
-type Local struct {
-	rate  float64
-	burst float64
-	idle  time.Duration
-	now   func() time.Time // overridable in tests
-
+type localShard struct {
 	mu      sync.Mutex
-	buckets map[string]*bucket
+	buckets map[string]bucket
 	lastGC  time.Time
 }
 
@@ -62,85 +43,154 @@ type bucket struct {
 	last   time.Time
 }
 
-// NewLocal creates a token-bucket limiter. rate is tokens per second; burst
-// is how many may accumulate. Both must be positive.
+// Local is a 64-shard bounded in-process token-bucket rate limiter.
+type Local struct {
+	rate        float64
+	burst       float64
+	idle        time.Duration
+	maxPerShard int
+	now         func() time.Time
+	shards      [localShardCount]localShard
+	lastGC      time.Time // retained for test clock initialization
+}
+
+// NewLocal creates a token-bucket limiter capped at 100,000 tracked keys.
 func NewLocal(rate float64, burst int) *Local {
+	return NewLocalWithLimit(rate, burst, defaultMaxKeys)
+}
+
+// NewLocalWithLimit creates a token-bucket limiter with an explicit max key capacity.
+func NewLocalWithLimit(rate float64, burst int, maxKeys int) *Local {
 	if rate <= 0 {
 		panic("ratelimit: rate must be positive")
 	}
 	if burst <= 0 {
 		panic("ratelimit: burst must be positive")
 	}
-	// A key sitting idle for a full refill (plus slack) is indistinguishable
-	// from a fresh one, so forgetting it changes no decision.
+	if maxKeys <= 0 {
+		maxKeys = defaultMaxKeys
+	}
 	full := time.Duration(float64(time.Second) * float64(burst) / rate)
-	idle := 2 * full
-	if idle < time.Minute {
-		idle = time.Minute
+	idle := max(2*full, time.Minute)
+	perShard := max((maxKeys+localShardCount-1)/localShardCount, 1)
+	now := time.Now()
+	l := &Local{
+		rate:        rate,
+		burst:       float64(burst),
+		idle:        idle,
+		maxPerShard: perShard,
+		now:         time.Now,
+		lastGC:      now,
 	}
-	return &Local{
-		rate:    rate,
-		burst:   float64(burst),
-		idle:    idle,
-		now:     time.Now,
-		buckets: make(map[string]*bucket),
-		lastGC:  time.Now(),
+	for i := range l.shards {
+		l.shards[i].buckets = make(map[string]bucket)
+		l.shards[i].lastGC = now
 	}
+	return l
 }
 
-// Allow implements Limiter.
+func shardIndex(key string) uint32 {
+	var h uint32 = 2166136261
+	for i := 0; i < len(key); i++ {
+		h ^= uint32(key[i])
+		h *= 16777619
+	}
+	return h & (localShardCount - 1)
+}
+
+// Allow implements Limiter with shard-local locking and inside-lock clock sampling.
 func (l *Local) Allow(_ context.Context, key string) (bool, error) {
 	if key == "" {
 		return true, nil
 	}
-	now := l.now()
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	sh := &l.shards[shardIndex(key)]
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
 
-	if now.Sub(l.lastGC) >= l.idle {
-		for k, b := range l.buckets {
+	now := l.now()
+	if sh.lastGC.Before(l.lastGC) {
+		sh.lastGC = l.lastGC
+	}
+	if now.Sub(sh.lastGC) >= l.idle {
+		for k, b := range sh.buckets {
 			if now.Sub(b.last) >= l.idle {
-				delete(l.buckets, k)
+				delete(sh.buckets, k)
 			}
 		}
-		l.lastGC = now
+		sh.lastGC = now
 	}
 
-	b := l.buckets[key]
-	if b == nil {
-		b = &bucket{tokens: l.burst, last: now}
-		l.buckets[key] = b
+	b, ok := sh.buckets[key]
+	if !ok {
+		if len(sh.buckets) >= l.maxPerShard {
+			evictShardLocked(sh, now, l.idle)
+		}
+		b = bucket{tokens: l.burst, last: now}
+	} else if elapsed := now.Sub(b.last).Seconds(); elapsed > 0 {
+		b.tokens = math.Min(l.burst, b.tokens+elapsed*l.rate)
 	}
-	b.tokens = math.Min(l.burst, b.tokens+now.Sub(b.last).Seconds()*l.rate)
 	b.last = now
 	if b.tokens < 1 {
+		sh.buckets[key] = b
 		return false, nil
 	}
 	b.tokens--
+	sh.buckets[key] = b
 	return true, nil
 }
 
-// Keys reports how many keys are currently tracked (for tests and metrics).
+func evictShardLocked(sh *localShard, now time.Time, idle time.Duration) {
+	// First sweep idle entries, bounded if none expired.
+	checked := 0
+	var oldestKey string
+	var oldestTime time.Time
+	for k, b := range sh.buckets {
+		if now.Sub(b.last) >= idle {
+			delete(sh.buckets, k)
+			return
+		}
+		if oldestKey == "" || b.last.Before(oldestTime) {
+			oldestKey, oldestTime = k, b.last
+		}
+		checked++
+		if checked >= evictSampleLimit && oldestKey != "" {
+			delete(sh.buckets, oldestKey)
+			return
+		}
+	}
+	if oldestKey != "" {
+		delete(sh.buckets, oldestKey)
+	}
+}
+
+// Keys reports tracked non-idle keys across all shards.
 func (l *Local) Keys() int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return len(l.buckets)
+	now := l.now()
+	total := 0
+	for i := range l.shards {
+		sh := &l.shards[i]
+		sh.mu.Lock()
+		for k, b := range sh.buckets {
+			if now.Sub(b.last) >= l.idle {
+				delete(sh.buckets, k)
+			}
+		}
+		total += len(sh.buckets)
+		sh.mu.Unlock()
+	}
+	return total
 }
 
 // ---------------------------------------------------------------- redis
 
-// Redis counts requests in fixed windows shared by every instance, so the
-// fleet enforces one limit instead of N × limit. The window starts with the
-// first request and is not a sliding one: a caller can send up to 2×limit
-// across a window boundary. That trade buys atomicity and one round trip.
+// Redis counts requests in fixed windows shared across instances.
 type Redis struct {
 	client *redis.Client
 	limit  int
 	window time.Duration
 }
 
-// NewRedis creates a shared fixed-window limiter: at most limit requests
-// per window, per key.
+// NewRedis creates a shared fixed-window limiter.
 func NewRedis(client *redis.Client, limit int, window time.Duration) *Redis {
 	if client == nil {
 		panic("ratelimit: redis client is nil")
@@ -154,38 +204,20 @@ func NewRedis(client *redis.Client, limit int, window time.Duration) *Redis {
 	return &Redis{client: client, limit: limit, window: window}
 }
 
-// Allow implements Limiter. A redis failure is returned as an error; the
-// middleware decides what to do about it (it lets the request through).
 func (r *Redis) Allow(ctx context.Context, key string) (bool, error) {
 	if key == "" {
 		return true, nil
 	}
-	n, err := r.incrWindow(ctx, key)
+	n, err := r.client.IncrBy(ctx, "ratelimit:"+key, 1, r.window)
 	if err != nil {
 		return false, err
 	}
 	return n <= int64(r.limit), nil
 }
 
-func (r *Redis) incrWindow(ctx context.Context, key string) (int64, error) {
-	return windowScript.RunInt(ctx, r.client, []string{"ratelimit:" + key},
-		r.window.Milliseconds())
-}
-
-// windowScript increments the window counter and arms its TTL on the first
-// request. Doing it in one script keeps the counter and the expiry from
-// drifting apart under concurrency.
-var windowScript = redis.NewScript(`local n = redis.call("incr", KEYS[1])
-if n == 1 then
-	redis.call("pexpire", KEYS[1], ARGV[1])
-end
-return n`)
-
 // ---------------------------------------------------------------- middleware
 
-// Middleware rejects requests over the limit with 429. When the limiter
-// itself fails (redis down, say) the request is allowed through: losing the
-// rate limit must not take the service down with it.
+// Middleware enforces l per derived key, failing open when the backend errors.
 func Middleware(l Limiter, key KeyFunc) httpx.Middleware {
 	return func(next httpx.HandlerFunc) httpx.HandlerFunc {
 		return func(ctx context.Context, r *http.Request) (any, error) {
@@ -195,7 +227,7 @@ func Middleware(l Limiter, key KeyFunc) httpx.Middleware {
 			}
 			ok, err := l.Allow(ctx, k)
 			if err != nil {
-				obs.Warn(ctx, "rate limiter unavailable; letting the request through", "err", err)
+				obs.Warn(ctx, "rate limiter unavailable; letting request through", "err", err)
 				return next(ctx, r)
 			}
 			if !ok {
@@ -207,12 +239,7 @@ func Middleware(l Limiter, key KeyFunc) httpx.Middleware {
 	}
 }
 
-// ByIP limits per client address.
-//
-// It uses RemoteAddr, which is the proxy's address behind a load balancer.
-// If your edge sets X-Forwarded-For and you trust it, combine explicitly:
-//
-//	ratelimit.ByHeader("X-Forwarded-For")
+// ByIP derives the key from r.RemoteAddr (not spoofable headers).
 func ByIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
@@ -221,13 +248,11 @@ func ByIP(r *http.Request) string {
 	return host
 }
 
-// ByHeader limits per header value — an API key, a tenant id.
+// ByHeader limits by a request header (note: callers without the header get key "",
+// skipping rate limiting; use only behind a trusted proxy or authenticated header).
 func ByHeader(name string) KeyFunc {
 	return func(r *http.Request) string { return r.Header.Get(name) }
 }
 
-// ByRoute limits per matched route pattern, ignoring who the caller is.
-func ByRoute(r *http.Request) string { return r.Pattern }
-
-// ByIPAndRoute combines the two into one key.
+func ByRoute(r *http.Request) string      { return r.Pattern }
 func ByIPAndRoute(r *http.Request) string { return ByIP(r) + "|" + r.Pattern }

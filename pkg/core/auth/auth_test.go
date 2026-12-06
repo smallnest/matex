@@ -618,3 +618,97 @@ func TestConfigDefaultsAndDisplay(t *testing.T) {
 		t.Fatalf("duration defaults not applied: %+v", cfg)
 	}
 }
+
+func TestHardenedAuthEdgeCases(t *testing.T) {
+	// 1. Nil Principal methods must not panic.
+	var nilP *Principal
+	if nilP.HasScope("x") || nilP.HasRole("y") || nilP.HasAnyRole("z") {
+		t.Fatal("nil Principal reported privileges")
+	}
+
+	// 2. Optional rejects malformed Authorization header instead of falling back to anonymous.
+	v := newHMAC(t, Config{})
+	mux := httpx.New(httpx.Config{Timeout: time.Second})
+	mux.Use(v.Optional())
+	mux.Handle("GET", "/opt", func(context.Context, *http.Request) (any, error) { return "ok", nil })
+	req := httptest.NewRequest(http.MethodGet, "/opt", nil)
+	req.Header.Set("Authorization", "Basic dXNlcjpwYXNz")
+	rec := httptest.NewRecorder()
+	mux.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("Optional with Basic header = %d, want 401", rec.Code)
+	}
+
+	// 3. Issue prevents Extra from overwriting scope/roles/nbf.
+	raw, err := v.Issue(IssueRequest{
+		Subject: "alice",
+		Scopes:  []string{"read"},
+		Roles:   []string{"viewer"},
+		Extra: map[string]any{
+			"scope": "admin:all",
+			"roles": []string{"superadmin"},
+			"nbf":   time.Now().Add(time.Hour).Unix(),
+		},
+	}, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := v.Verify(context.Background(), raw)
+	if err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	if p.HasScope("admin:all") || p.HasRole("superadmin") {
+		t.Fatalf("Extra overwrote privilege claims: %+v", p)
+	}
+}
+
+func TestJWKSRejectsEncryptionKeyAlgMismatchAndUnknownKidCooldown(t *testing.T) {
+	priv := rsaKey()
+	pub := &priv.PublicKey
+	enc := base64.RawURLEncoding
+	doc := func(use, alg string) string {
+		b, _ := jsonx.Marshal(map[string]any{"keys": []map[string]string{{
+			"kty": "RSA", "kid": "k1", "use": use, "alg": alg,
+			"n": enc.EncodeToString(pub.N.Bytes()),
+			"e": enc.EncodeToString(big.NewInt(int64(pub.E)).Bytes()),
+		}}})
+		return string(b)
+	}
+
+	upstream := &jwksServer{}
+	srv := httptest.NewServer(upstream)
+	defer srv.Close()
+
+	// use="enc" must be ignored/rejected.
+	upstream.set(doc("enc", "RS256"))
+	v, err := New(Config{JWKSURL: srv.URL, JWKSTTL: time.Hour})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok := signRS256(t, priv, "k1", jwt.MapClaims{"sub": "bob", "exp": time.Now().Add(time.Hour).Unix()})
+	if _, err := v.Verify(context.Background(), tok); err == nil {
+		t.Fatal("accepted JWK with use=enc")
+	}
+
+	// Alg mismatch ("RS512" key vs RS256 token) must fail; unknown kid must return 401 and honor cooldown.
+	upstream.set(doc("sig", "RS512"))
+	v2, _ := New(Config{JWKSURL: srv.URL, JWKSTTL: time.Hour})
+	if _, err := v2.Verify(context.Background(), tok); err == nil {
+		t.Fatal("accepted token whose alg mismatches JWK alg")
+	}
+	bogus := signRS256(t, priv, "missing-1", jwt.MapClaims{"sub": "bob", "exp": time.Now().Add(time.Hour).Unix()})
+	_, err = v2.Verify(context.Background(), bogus)
+	if st, _, _ := errs.Status(err); st != http.StatusUnauthorized {
+		t.Fatalf("unknown kid status = %d, want 401", st)
+	}
+	hitsBefore := upstream.count()
+	for range 5 {
+		_, err = v2.Verify(context.Background(), signRS256(t, priv, "missing-2", jwt.MapClaims{"sub": "bob", "exp": time.Now().Add(time.Hour).Unix()}))
+		if st, _, _ := errs.Status(err); st != http.StatusUnauthorized {
+			t.Fatalf("cooldown unknown kid status = %d, want 401", st)
+		}
+	}
+	if upstream.count() != hitsBefore {
+		t.Fatalf("unknown kid triggered %d extra JWKS fetches inside cooldown", upstream.count()-hitsBefore)
+	}
+}

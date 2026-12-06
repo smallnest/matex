@@ -3,11 +3,23 @@ package task
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/smallnest/matex/pkg/core/db"
 	"github.com/smallnest/matex/pkg/core/obs"
 )
+
+var afterCommitHook atomic.Pointer[func(context.Context, func(context.Context) error) error]
+
+// RegisterAfterCommit installs a transaction after-commit deferrer
+// (registered automatically by pkg/core/db on init).
+func RegisterAfterCommit(fn func(context.Context, func(context.Context) error) error) {
+	if fn == nil {
+		afterCommitHook.Store(nil)
+		return
+	}
+	afterCommitHook.Store(&fn)
+}
 
 // Background runs fn in a goroutine nobody waits for at the call site. It
 // receives a context detached from the caller's cancellation — a response
@@ -22,10 +34,15 @@ import (
 // run at shutdown (verticle wires that) so live work finishes before the
 // infrastructure closes underneath it.
 func Background(ctx context.Context, fn Func) {
-	_ = db.AfterCommit(ctx, func(ctx context.Context) error {
-		MainDrainer.Go(context.WithoutCancel(ctx), fn)
+	launch := func(c context.Context) error {
+		MainDrainer.Go(context.WithoutCancel(c), fn)
 		return nil
-	})
+	}
+	if h := afterCommitHook.Load(); h != nil {
+		_ = (*h)(ctx, launch)
+		return
+	}
+	_ = launch(ctx)
 }
 
 // Drainer tracks background work so shutdown can wait for it.

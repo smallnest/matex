@@ -41,17 +41,19 @@ type storeFactory struct {
 	new  func(t *testing.T) Store
 }
 
+func newTestStore(tb testing.TB) *DBStore {
+	tb.Helper()
+	s := NewDBStore(dbtest.Start(tb))
+	if err := s.CreateTables(context.Background()); err != nil {
+		tb.Fatal(err)
+	}
+	return s
+}
+
 func stores(t *testing.T) []storeFactory {
 	t.Helper()
 	return []storeFactory{
-		{"memory", func(*testing.T) Store { return NewMemoryStore() }},
-		{"db", func(t *testing.T) Store {
-			s := NewDBStore(dbtest.Start(t))
-			if err := s.CreateTables(context.Background()); err != nil {
-				t.Fatal(err)
-			}
-			return s
-		}},
+		{"db", func(t *testing.T) Store { return newTestStore(t) }},
 	}
 }
 
@@ -261,8 +263,8 @@ func TestLifecycle(t *testing.T) {
 			}
 			in = h.info(id)
 			requireStatus(t, in, Completed)
-			if got, want := string(in.Output), "null"; got != want {
-				t.Fatalf("output = %s, want %s", got, want)
+			if len(in.Output) != 0 {
+				t.Fatalf("output = %s, want empty", in.Output)
 			}
 			if got := in.Attributes["phase"]; got != "done" {
 				t.Fatalf("phase = %q, want done", got)
@@ -353,7 +355,7 @@ func (v *valueFlow) Handle(run *Run) error {
 }
 
 func TestDuplicateNameFails(t *testing.T) {
-	h := newHarness(t, NewMemoryStore())
+	h := newHarness(t, newTestStore(t))
 	w := &dupFlow{}
 	if err := h.r.Register(w); err != nil {
 		t.Fatal(err)
@@ -377,7 +379,7 @@ func (*dupFlow) Handle(run *Run) error {
 }
 
 func TestSleepDurationChangeFailsReplay(t *testing.T) {
-	h := newHarness(t, NewMemoryStore())
+	h := newHarness(t, newTestStore(t))
 	var dur atomic.Int64
 	dur.Store(int64(45 * time.Minute))
 	w := &sleepFlow{Tag: bindState(t, &dur)}
@@ -510,7 +512,7 @@ func (*lateWait) Handle(run *Run) error {
 }
 
 func TestResumeBackoffIsRejected(t *testing.T) {
-	h := newHarness(t, NewMemoryStore())
+	h := newHarness(t, newTestStore(t))
 	var runs atomic.Int64
 	w := &retryFlow{Tag: bindState(t, &runs)}
 	if err := h.r.Register(w); err != nil {
@@ -611,7 +613,7 @@ func TestRetriesExhaustedFailsRun(t *testing.T) {
 }
 
 func TestPanicIsAFailedAttempt(t *testing.T) {
-	h := newHarness(t, NewMemoryStore())
+	h := newHarness(t, newTestStore(t))
 	w := &panicFlow{}
 	if err := h.r.Register(w); err != nil {
 		t.Fatal(err)
@@ -630,7 +632,7 @@ func (*panicFlow) Handle(run *Run) error {
 }
 
 func TestStepFailureIsReplayedDeterministically(t *testing.T) {
-	h := newHarness(t, NewMemoryStore())
+	h := newHarness(t, newTestStore(t))
 	var compensated atomic.Int64
 	w := &compensate{Tag: bindState(t, &compensated)}
 	if err := h.r.Register(w); err != nil {
@@ -805,7 +807,7 @@ func TestPrune(t *testing.T) {
 }
 
 func TestInfoAndList(t *testing.T) {
-	h := newHarness(t, NewMemoryStore())
+	h := newHarness(t, newTestStore(t))
 	w := plain{Tag: bindState(t, &effects{})}
 	if err := h.r.Register(w); err != nil {
 		t.Fatal(err)
@@ -929,7 +931,7 @@ func (c *countedSteps) Handle(run *Run) error {
 }
 
 func TestUnknownWorkflowFails(t *testing.T) {
-	h := newHarness(t, NewMemoryStore())
+	h := newHarness(t, newTestStore(t))
 	w := plain{Tag: bindState(t, &effects{})}
 	if err := h.r.Register(w); err != nil {
 		t.Fatal(err)
@@ -947,7 +949,7 @@ func TestUnknownWorkflowFails(t *testing.T) {
 }
 
 func TestStepTimeout(t *testing.T) {
-	h := newHarness(t, NewMemoryStore())
+	h := newHarness(t, newTestStore(t))
 	w := &slowStep{}
 	if err := h.r.Register(w); err != nil {
 		t.Fatal(err)
@@ -1014,7 +1016,7 @@ func TestLeaseFencingRejectsStaleWorker(t *testing.T) {
 }
 
 func TestRenewMathRenewsBeforeExpiry(t *testing.T) {
-	store := NewMemoryStore()
+	store := newTestStore(t)
 	c := newClock()
 	r, err := New(Config{Store: store, Now: c.Now})
 	if err != nil {
@@ -1135,7 +1137,7 @@ func TestSuspendGateAndResume(t *testing.T) {
 }
 
 func TestStepPendingBackoffPreventsEarlyRun(t *testing.T) {
-	h := newHarness(t, NewMemoryStore())
+	h := newHarness(t, newTestStore(t))
 	var runs atomic.Int64
 	w := &retryFlow{Tag: bindState(t, &runs)}
 	if err := h.r.Register(w); err != nil {
@@ -1150,12 +1152,12 @@ func TestStepPendingBackoffPreventsEarlyRun(t *testing.T) {
 	if err := h.r.Resume(t.Context(), id, "flaky", "x"); err == nil {
 		t.Fatal("expected resume of retrying step to fail")
 	}
-	// Manually force Status to Pending with DueAt=now on MemoryStore to simulate spurious wake.
-	ms := h.store.(*MemoryStore)
-	ms.mu.Lock()
-	ms.runs[id].rec.Status = Pending
-	ms.runs[id].rec.DueAt = h.clock.Now()
-	ms.mu.Unlock()
+	// Manually force Status to Pending with DueAt=now on DBStore to simulate spurious wake.
+	if _, err := h.store.(*DBStore).db.Exec(t.Context(),
+		"UPDATE workflow_runs SET status = 'pending', due_at = ? WHERE id = ?",
+		h.clock.Now().UnixNano(), id); err != nil {
+		t.Fatal(err)
+	}
 
 	h.step()
 	if got := runs.Load(); got != 1 {
@@ -1174,7 +1176,7 @@ func (*configTimeoutFlow) Handle(run *Run) error {
 }
 
 func TestConfigStepTimeoutAndWorkerCancelDoesNotBurnTry(t *testing.T) {
-	store := NewMemoryStore()
+	store := newTestStore(t)
 	c := newClock()
 	r, err := New(Config{Store: store, Now: c.Now, StepTimeout: 20 * time.Millisecond})
 	if err != nil {
@@ -1199,7 +1201,7 @@ func TestConfigStepTimeoutAndWorkerCancelDoesNotBurnTry(t *testing.T) {
 
 	// Worker cancellation must NOT burn a try.
 	started := make(chan struct{})
-	r2, _ := New(Config{Store: NewMemoryStore(), Now: c.Now})
+	r2, _ := New(Config{Store: newTestStore(t), Now: c.Now})
 	_ = r2.Register(&workerCancelFlow{})
 	tag := bindState(t, started)
 	res2, err := r2.Start(t.Context(), &workerCancelFlow{Tag: tag})
@@ -1250,7 +1252,7 @@ func (f *emptyBackoffFlow) Handle(run *Run) error {
 }
 
 func TestEmptyBackoffDoesNotPanic(t *testing.T) {
-	h := newHarness(t, NewMemoryStore())
+	h := newHarness(t, newTestStore(t))
 	var n atomic.Int64
 	w := &emptyBackoffFlow{Tag: bindState(t, &n)}
 	if err := h.r.Register(w); err != nil {
@@ -1280,7 +1282,7 @@ func (f *reorderFlow) Handle(run *Run) error {
 }
 
 func TestPositionalReplayMismatchFailsWithReplayError(t *testing.T) {
-	h := newHarness(t, NewMemoryStore())
+	h := newHarness(t, newTestStore(t))
 	var flip atomic.Bool
 	w := &reorderFlow{Tag: bindState(t, &flip)}
 	if err := h.r.Register(w); err != nil {
@@ -1351,5 +1353,148 @@ func TestListAttributeFilterExactAndTypedNilRegister(t *testing.T) {
 	got, err := h.r.List(t.Context(), Filter{Attributes: map[string]string{"env": "prod"}})
 	if err != nil || len(got) != 1 || got[0].Attributes["env"] != "prod" {
 		t.Fatalf("List exact attr = %+v, %v", got, err)
+	}
+}
+
+type valueNamedFlow struct{}
+
+func (valueNamedFlow) WorkflowName() string { return "custom.value.flow" }
+func (valueNamedFlow) Handle(*Run) error    { return nil }
+
+func TestRegisterTypedNilValueReceiverNamed(t *testing.T) {
+	s := newTestStore(t)
+	r, err := New(Config{Store: s})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Register((*valueNamedFlow)(nil)); err != nil {
+		t.Fatalf("Register((*valueNamedFlow)(nil)) failed: %v", err)
+	}
+	res, err := r.Start(t.Context(), valueNamedFlow{})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	if n, err := r.RunOnce(t.Context()); err != nil || n != 1 {
+		t.Fatalf("RunOnce = %d, %v", n, err)
+	}
+	in, err := r.Info(t.Context(), res.ID)
+	if err != nil || in.Status != Completed || in.Workflow != "custom.value.flow" {
+		t.Fatalf("Info = %+v, %v", in, err)
+	}
+}
+
+type leaseCancelFlow struct {
+	Tag string
+}
+
+func (leaseCancelFlow) Handle(run *Run) error {
+	started, done := lookupLeasePair(run.ID())
+	if started != nil {
+		close(started)
+	}
+	<-run.Context().Done()
+	if done != nil {
+		close(done)
+	}
+	return run.Context().Err()
+}
+
+var (
+	leasePairsMu sync.Mutex
+	leasePairs   = map[string][2]chan struct{}{}
+)
+
+func bindLeasePair(id string) (started, done chan struct{}) {
+	started, done = make(chan struct{}), make(chan struct{})
+	leasePairsMu.Lock()
+	leasePairs[id] = [2]chan struct{}{started, done}
+	leasePairsMu.Unlock()
+	return started, done
+}
+
+func lookupLeasePair(id string) (started, done chan struct{}) {
+	leasePairsMu.Lock()
+	p := leasePairs[id]
+	leasePairsMu.Unlock()
+	return p[0], p[1]
+}
+
+func TestLeaseLossCancelsStepContext(t *testing.T) {
+	s := newTestStore(t)
+	c := newClock()
+	r, err := New(Config{Store: s, Now: c.Now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.renewInterval = 2 * time.Millisecond
+	if err := r.Register(&leaseCancelFlow{}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := r.Start(t.Context(), &leaseCancelFlow{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	started, ctxClosed := bindLeasePair(res.ID)
+
+	advDone := make(chan error, 1)
+	go func() {
+		_, err := r.RunOnce(t.Context())
+		advDone <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("workflow did not start")
+	}
+
+	if _, err := s.db.Exec(t.Context(), `UPDATE workflow_runs SET lease_token = 'stolen' WHERE id = ?`, res.ID); err != nil {
+		t.Fatal(err)
+	}
+	c.Advance(2*leaseDuration/3 + time.Millisecond)
+
+	select {
+	case <-ctxClosed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("step context was not cancelled after lease loss")
+	}
+	if err := <-advDone; err != nil {
+		t.Fatalf("RunOnce err = %v", err)
+	}
+}
+
+type benchListFlow struct{ I int }
+
+func (benchListFlow) WorkflowName() string { return "bench.list.flow" }
+func (b benchListFlow) Handle(run *Run) error {
+	for i := range 5 {
+		if err := run.Do(fmt.Sprintf("s%d", i), func(context.Context) error { return nil }); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func BenchmarkWorkflowList(b *testing.B) {
+	s := newTestStore(b)
+	r, err := New(Config{Store: s})
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := r.Register(benchListFlow{}); err != nil {
+		b.Fatal(err)
+	}
+	for i := range 20 {
+		if _, err := r.Start(b.Context(), benchListFlow{I: i}); err != nil {
+			b.Fatal(err)
+		}
+	}
+	if _, err := r.RunOnce(b.Context()); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := r.List(b.Context(), Filter{}); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

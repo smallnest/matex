@@ -61,11 +61,13 @@ func New(cfg Config, opts ...grpc.ServerOption) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("grpcx: listen %s: %w", cfg.Addr, err)
 	}
-	opts = append(opts,
+	all := make([]grpc.ServerOption, 0, len(opts)+2)
+	all = append(all, opts...)
+	all = append(all,
 		grpc.ChainUnaryInterceptor(traceUnaryServer),
 		grpc.ChainStreamInterceptor(traceStreamServer),
 	)
-	s := &Server{grpc: grpc.NewServer(opts...), ln: ln}
+	s := &Server{grpc: grpc.NewServer(all...), ln: ln}
 	if cfg.Health == nil || *cfg.Health {
 		s.hs = health.NewServer()
 		s.hs.SetServingStatus("", healthpb.HealthCheckResponse_NOT_SERVING)
@@ -133,6 +135,11 @@ func (s *Server) Shutdown(ctx context.Context) error {
 // composed (it runs outside the tracing one); use grpc.ChainUnaryInterceptor
 // for predictable ordering.
 func Dial(ctx context.Context, target string, opts ...grpc.DialOption) (*grpc.ClientConn, error) {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+	}
 	all := append([]grpc.DialOption{
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithChainUnaryInterceptor(traceUnaryClient),

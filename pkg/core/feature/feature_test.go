@@ -91,3 +91,29 @@ func TestEnvName(t *testing.T) {
 		}
 	}
 }
+
+func TestCaseInsensitiveRegisterAndSet(t *testing.T) {
+	reset()
+	Register(Flag{Name: "MixedCase-Flag", Default: true})
+	if !Enabled("mixedcase-flag") || !Enabled("MIXEDCASE-FLAG") {
+		t.Fatal("mixed-case registered flag not resolved case-insensitively")
+	}
+	Set("MixedCase-Flag", false)
+	if Enabled("mixedcase-flag") {
+		t.Fatal("mixed-case runtime Set not resolved")
+	}
+}
+
+func BenchmarkEnabled(b *testing.B) {
+	reset()
+	Register(Flag{Name: "checkout-v2", Default: false})
+	Set("checkout-v2", true)
+	f := Flag{Name: "checkout-v2"}
+	b.ResetTimer()
+	b.ReportAllocs()
+	for b.Loop() {
+		if !f.Enabled() {
+			b.Fatal("expected true")
+		}
+	}
+}

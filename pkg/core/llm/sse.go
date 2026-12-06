@@ -2,45 +2,51 @@ package llm
 
 import (
 	"bufio"
+	"bytes"
 	"io"
-	"strings"
 )
 
-// sse reads Server-Sent Events from a stream. Only the data lines of each
-// event are kept, joined with "\n" as the spec requires.
+const maxSSELineBytes = 1 << 20 // 1 MiB bounded line size
+
+// sse reads Server-Sent Events from a stream into a reusable byte buffer.
 type sse struct {
-	r *bufio.Reader
+	sc  *bufio.Scanner
+	buf bytes.Buffer
 }
 
-func newSSE(r io.Reader) *sse { return &sse{r: bufio.NewReader(r)} }
+func newSSE(r io.Reader) *sse {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 0, 8<<10), maxSSELineBytes)
+	return &sse{sc: sc}
+}
 
-// next returns the next event's data. ok is false at end of stream. A blank
-// line ends an event; lines that begin with ":" are comments and dropped.
-func (s *sse) next() (data string, ok bool, err error) {
-	var lines []string
-	for {
-		line, err := s.r.ReadString('\n')
-		if err != nil {
-			if err == io.EOF {
-				if len(lines) > 0 {
-					return strings.Join(lines, "\n"), true, nil
-				}
-				return "", false, nil
-			}
-			return "", false, err
-		}
-		line = strings.TrimRight(line, "\r\n")
-		if line == "" {
-			if len(lines) > 0 {
-				return strings.Join(lines, "\n"), true, nil
+// next returns the next SSE frame's joined data payload, returning false at EOF.
+func (s *sse) next() ([]byte, bool, error) {
+	s.buf.Reset()
+	for s.sc.Scan() {
+		line := bytes.TrimSuffix(s.sc.Bytes(), []byte{'\r'})
+		if len(line) == 0 {
+			if s.buf.Len() > 0 {
+				return s.buf.Bytes(), true, nil
 			}
 			continue
 		}
-		if strings.HasPrefix(line, ":") {
+		if line[0] == ':' {
 			continue
 		}
-		if v, ok := strings.CutPrefix(line, "data:"); ok {
-			lines = append(lines, strings.TrimPrefix(v, " "))
+		if rest, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+			rest = bytes.TrimPrefix(rest, []byte{' '})
+			if s.buf.Len() > 0 {
+				s.buf.WriteByte('\n')
+			}
+			s.buf.Write(rest)
 		}
 	}
+	if err := s.sc.Err(); err != nil {
+		return nil, false, err
+	}
+	if s.buf.Len() > 0 {
+		return s.buf.Bytes(), true, nil
+	}
+	return nil, false, nil
 }

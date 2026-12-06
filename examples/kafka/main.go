@@ -53,15 +53,15 @@ func (s *kafkaService) Setup(ctx context.Context, env *verticle.Env) error {
 	if err := env.DecodeService(&s.cfg); err != nil {
 		return err
 	}
-	p, ok := env.Kafka()
+	p, ok := kafka.From(env)
 	if !ok {
 		return errors.New("kafkademo: the `kafka:` section is required (start Kafka first: make dev)")
 	}
 	s.p = p
 
 	if s.cfg.Consume {
-		// The same brokers/client id the producer used.
-		cfg, topic, group := env.KafkaCfg, s.cfg.Topic, s.cfg.Group
+		cfg, _ := kafka.ConfigFrom(env)
+		topic, group := s.cfg.Topic, s.cfg.Group
 		env.Block("consumer", func(ctx context.Context) error {
 			obs.Info(ctx, "consumer started", "topic", topic, "group", group)
 			return kafka.RunConsumer(ctx, cfg, group, []string{topic}, s.handle)
@@ -141,7 +141,7 @@ func main() {
 	conf := flag.String("conf", "examples/kafka/config.yaml", "config file")
 	flag.Parse()
 
-	if err := verticle.Run(context.Background(), &kafkaService{}, verticle.WithConf(*conf)); err != nil {
+	if err := verticle.Run(context.Background(), &kafkaService{}, verticle.WithConf(*conf), verticle.With(kafka.Module())); err != nil {
 		fmt.Fprintln(os.Stderr, "fatal:", err)
 		os.Exit(1)
 	}

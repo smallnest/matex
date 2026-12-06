@@ -9,30 +9,15 @@
 //	})
 //	var u User
 //	err := c.Get(ctx, "/users/%d", id).Query("expand", "team").Send(&u)
-//
-// A Client holds the settings shared by every call to one host — base URL,
-// credentials, timeout, retry budget, breaker. A Request holds the
-// per-call details — path, query, headers, body, overrides — and is
-// built fluently on top of the client. Nothing is sent until Do, Bytes,
-// Send or Error is called; those decode the response and turn a non-2xx
-// status into a *Error.
-//
-// Every attempt stamps the W3C traceparent into its headers (a no-op when
-// tracing is off), so the callee joins the caller's trace, and logs the
-// outcome on the request's context logger.
-//
-// Retries default to idempotent methods only (GET, HEAD, PUT, DELETE):
-// a POST replayed after a timeout may charge the card twice. Retryable
-// failures are 5xx, 429 and transport errors; for POST and PATCH only
-// transport errors are retried — a connection that never carried the
-// request did no work — unless UnsafeRetry opts in to more.
 package httpclient
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -42,54 +27,50 @@ import (
 
 	"github.com/smallnest/matex/pkg/core/breaker"
 	"github.com/smallnest/matex/pkg/core/obs"
+	"github.com/smallnest/matex/pkg/core/task"
 )
 
 // DefaultTimeout bounds one attempt when Config.Timeout is zero.
 const DefaultTimeout = 30 * time.Second
 
+var defaultPooledTransport = cloneDefaultTransport()
+
+func cloneDefaultTransport() http.RoundTripper {
+	if dt, ok := http.DefaultTransport.(*http.Transport); ok {
+		t := dt.Clone()
+		t.MaxIdleConns = 100
+		t.MaxIdleConnsPerHost = 100
+		t.ForceAttemptHTTP2 = true
+		return t
+	}
+	return http.DefaultTransport
+}
+
 // Config configures a Client. Zero values take the documented defaults.
 type Config struct {
-	// BaseURL is prefixed to every relative path, e.g.
-	// "https://api.example.com". A trailing slash is dropped. Requests to
-	// absolute URLs ignore it.
-	BaseURL string
-	// Timeout bounds one attempt, not the whole retry sequence; the
-	// caller's context bounds that. Zero means DefaultTimeout.
-	Timeout time.Duration
-	// Retries is how many extra attempts a retryable failure gets.
-	Retries int
-	// Headers are sent on every request.
-	Headers map[string]string
-	// Bearer is sent as "Authorization: Bearer <token>".
-	Bearer string
-	// BasicAuth sends HTTP basic authentication when both fields are set;
-	// it is ignored when Bearer is set.
+	BaseURL   string
+	Timeout   time.Duration
+	Retries   int
+	Headers   map[string]string
+	Bearer    string
 	BasicAuth [2]string
-	// BaseDelay is the backoff before the first retry; it doubles each
-	// time, with full jitter, up to 5s. Zero means 100ms.
 	BaseDelay time.Duration
-	// Breaker, when set, gates every call: while it is open requests fail
-	// fast with breaker.ErrOpen instead of waiting out the timeout.
-	Breaker *breaker.Breaker
-	// Transport replaces http.DefaultTransport. Set connection-pool
-	// limits here.
+	Breaker   *breaker.Breaker
 	Transport http.RoundTripper
 }
 
-// Client is one upstream API. It is safe for concurrent use and its
-// methods never mutate it, so a single Client is shared by the whole
-// process.
+// Client is one upstream API. Safe for concurrent use across goroutines.
 type Client struct {
-	cfg   Config
-	http  *http.Client
-	base  *url.URL
-	setup error
+	cfg        Config
+	http       *http.Client
+	streamHTTP *http.Client
+	base       *url.URL
+	setup      error
 }
 
 var errTooManyRedirects = errors.New("httpclient: stopped after 10 redirects")
 
-// New creates a Client. An invalid BaseURL is not an error here (New has
-// no error to return); it surfaces on the first request.
+// New creates a Client. An invalid BaseURL surfaces on the first request.
 func New(cfg Config) *Client {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = DefaultTimeout
@@ -100,20 +81,12 @@ func New(cfg Config) *Client {
 	if cfg.Retries < 0 {
 		cfg.Retries = 0
 	}
-	c := &Client{cfg: cfg}
-	c.http = &http.Client{
-		Transport: cfg.Transport,
-		// A redirect must not carry credentials to another host.
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 10 {
-				return errTooManyRedirects
-			}
-			if len(via) > 0 && via[0].URL.Host != req.URL.Host {
-				req.Header.Del("Authorization")
-			}
-			return nil
-		},
+	tr := cfg.Transport
+	if tr == nil {
+		tr = defaultPooledTransport
 	}
+	c := &Client{cfg: cfg}
+	c.initClients(tr)
 	if cfg.BaseURL != "" {
 		if u, err := url.Parse(cfg.BaseURL); err == nil {
 			c.base = u
@@ -124,14 +97,54 @@ func New(cfg Config) *Client {
 	return c
 }
 
-// With returns a copy of the client with an extra default header. The
-// parent is untouched, so per-tenant tokens can share one transport:
-//
-//	tenant := c.With(httpclient.WithHeader("X-Tenant", t.ID))
+func (c *Client) initClients(tr http.RoundTripper) {
+	c.http = &http.Client{
+		Transport:     tr,
+		CheckRedirect: checkRedirect,
+	}
+	streamTr := tr
+	if ht, ok := tr.(*http.Transport); ok && c.cfg.Timeout > 0 {
+		st := ht.Clone()
+		st.ResponseHeaderTimeout = c.cfg.Timeout
+		streamTr = st
+	}
+	c.streamHTTP = &http.Client{
+		Transport:     streamTr,
+		CheckRedirect: checkRedirect,
+	}
+}
+
+// CloseIdleConnections closes idle HTTP connections held by this client's transport.
+func (c *Client) CloseIdleConnections() {
+	if c.http != nil {
+		c.http.CloseIdleConnections()
+	}
+	if c.streamHTTP != nil && c.streamHTTP != c.http {
+		c.streamHTTP.CloseIdleConnections()
+	}
+}
+
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errTooManyRedirects
+	}
+	if len(via) > 0 {
+		first, prev := via[0].URL, via[len(via)-1].URL
+		crossHost := !strings.EqualFold(first.Host, req.URL.Host) || !strings.EqualFold(prev.Host, req.URL.Host)
+		downgrade := (strings.EqualFold(first.Scheme, "https") || strings.EqualFold(prev.Scheme, "https")) && !strings.EqualFold(req.URL.Scheme, "https")
+		if crossHost || downgrade {
+			req.Header.Del("Authorization")
+			req.Header.Del("Cookie")
+			req.Header.Del("Proxy-Authorization")
+			req.Header.Del("X-Api-Key")
+		}
+	}
+	return nil
+}
+
+// With returns a derived Client with the options applied; the parent is untouched.
 func (c *Client) With(opts ...Option) *Client {
 	d := *c
-	// Copy before the options run: an option that writes into the map
-	// would otherwise change the parent's headers too.
 	if c.cfg.Headers != nil {
 		h := make(map[string]string, len(c.cfg.Headers)+len(opts))
 		for k, v := range c.cfg.Headers {
@@ -144,12 +157,7 @@ func (c *Client) With(opts ...Option) *Client {
 	for _, o := range opts {
 		o(&d)
 	}
-	// The copy gets its own http.Client so a changed timeout or auth
-	// cannot race with callers still using the parent.
-	d.http = &http.Client{
-		Transport:     c.http.Transport,
-		CheckRedirect: c.http.CheckRedirect,
-	}
+	d.initClients(c.http.Transport)
 	return &d
 }
 
@@ -171,38 +179,24 @@ func WithTimeout(d time.Duration) Option {
 	return func(c *Client) { c.cfg.Timeout = d }
 }
 
-// Get starts a request with an optional fmt-formatted path. The result is
-// not sent until Send, Bytes, Do or Error is called.
 func (c *Client) Get(ctx context.Context, path string, args ...any) *Request {
 	return c.newRequest(ctx, http.MethodGet, path, args)
 }
-
-// Post starts a POST. Pass a body with JSONBody, Body or FormValues.
 func (c *Client) Post(ctx context.Context, path string, args ...any) *Request {
 	return c.newRequest(ctx, http.MethodPost, path, args)
 }
-
-// Put starts a PUT.
 func (c *Client) Put(ctx context.Context, path string, args ...any) *Request {
 	return c.newRequest(ctx, http.MethodPut, path, args)
 }
-
-// Patch starts a PATCH.
 func (c *Client) Patch(ctx context.Context, path string, args ...any) *Request {
 	return c.newRequest(ctx, http.MethodPatch, path, args)
 }
-
-// Delete starts a DELETE.
 func (c *Client) Delete(ctx context.Context, path string, args ...any) *Request {
 	return c.newRequest(ctx, http.MethodDelete, path, args)
 }
-
-// Head starts a HEAD.
 func (c *Client) Head(ctx context.Context, path string, args ...any) *Request {
 	return c.newRequest(ctx, http.MethodHead, path, args)
 }
-
-// Req starts a request with any method.
 func (c *Client) Req(ctx context.Context, method, path string, args ...any) *Request {
 	return c.newRequest(ctx, method, path, args)
 }
@@ -215,17 +209,10 @@ func (c *Client) newRequest(ctx context.Context, method, path string, args []any
 	if len(args) > 0 {
 		p = fmt.Sprintf(path, args...)
 	}
-	return &Request{
-		c:       c,
-		ctx:     ctx,
-		method:  method,
-		path:    p,
-		retries: c.cfg.Retries,
-	}
+	return &Request{c: c, ctx: ctx, method: method, path: p, retries: c.cfg.Retries}
 }
 
-// Resolve joins the path onto the client and request URLs. Exported so
-// callers can build a URL for logging or signing before sending.
+// Resolve joins path onto the client's BaseURL without double-unescaping segments.
 func (c *Client) Resolve(path string) (string, error) {
 	u, err := c.resolve(path)
 	if err != nil {
@@ -234,10 +221,6 @@ func (c *Client) Resolve(path string) (string, error) {
 	return u.String(), nil
 }
 
-// resolve mirrors net/url.ResolveReference but keeps BaseURL's path as a
-// prefix: base "https://h/api" plus "/users" is "https://h/api/users",
-// while the stdlib would drop "/api". A "../" segments still climbs, as
-// callers expect from a relative reference.
 func (c *Client) resolve(path string) (*url.URL, error) {
 	if c.setup != nil {
 		return nil, c.setup
@@ -246,16 +229,19 @@ func (c *Client) resolve(path string) (*url.URL, error) {
 	if err != nil {
 		return nil, fmt.Errorf("httpclient: path %q: %w", path, err)
 	}
-	if ref.IsAbs() {
-		return ref, nil
-	}
-	if c.base == nil {
+	if ref.IsAbs() || c.base == nil {
 		return ref, nil
 	}
 	u := *c.base
-	u.RawQuery, u.Fragment = "", ""
-	u.Path = joinPath(c.base.Path, ref.Path)
-	u.RawPath = ""
+	u.Fragment = ""
+	joined := joinPath(c.base.EscapedPath(), ref.EscapedPath())
+	if unescaped, err := url.PathUnescape(joined); err == nil {
+		u.Path = unescaped
+		u.RawPath = joined
+	} else {
+		u.Path = joined
+		u.RawPath = ""
+	}
 	u.RawQuery = ref.RawQuery
 	return &u, nil
 }
@@ -267,13 +253,9 @@ func joinPath(base, ref string) string {
 	if base == "" {
 		return ref
 	}
-	dir := strings.HasSuffix(ref, "/")
-	// path.Join-like cleaning, written by hand to avoid importing path
-	// just for url segments with percent-escapes.
-	return collapseURLPath(base+"/"+ref, dir)
+	return collapseURLPath(base+"/"+ref, strings.HasSuffix(ref, "/"))
 }
 
-// collapseURLPath removes "." and ".." segments and duplicate slashes.
 func collapseURLPath(p string, keepTrailing bool) string {
 	segs := strings.Split(p, "/")
 	out := make([]string, 0, len(segs))
@@ -295,14 +277,9 @@ func collapseURLPath(p string, keepTrailing bool) string {
 	return r
 }
 
-// Retryable reports whether err is a failure a retry might fix: a
-// *Error with Retryable set, or a transport-level error. Used as the
-// predicate for retry.Config.
+// Retryable reports whether err is a transient failure worth retrying.
 func Retryable(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, breaker.ErrOpen) {
+	if err == nil || errors.Is(err, breaker.ErrOpen) {
 		return false
 	}
 	var e *Error
@@ -312,9 +289,6 @@ func Retryable(err error) bool {
 	return isTransportError(err)
 }
 
-// isTransportError reports requests that failed on the wire — the
-// connection broke or timed out, no response arrived. A 4xx/5xx is not
-// one: it carries a *Error and is classified there.
 func isTransportError(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, errTooManyRedirects) {
 		return false
@@ -330,7 +304,6 @@ func isTransportError(err error) bool {
 	return errors.As(err, &ne)
 }
 
-// idempotent reports whether replaying the method is safe by construction.
 func idempotent(method string) bool {
 	switch method {
 	case http.MethodGet, http.MethodHead, http.MethodPut, http.MethodDelete, http.MethodOptions:
@@ -339,7 +312,6 @@ func idempotent(method string) bool {
 	return false
 }
 
-// statusError maps a non-2xx response onto *Error.
 func statusError(method string, u *url.URL, resp *http.Response, body []byte) *Error {
 	e := &Error{
 		Method:    method,
@@ -348,16 +320,14 @@ func statusError(method string, u *url.URL, resp *http.Response, body []byte) *E
 		Header:    resp.Header,
 		Body:      body,
 		RequestID: resp.Header.Get("X-Request-ID"),
+		Retryable: resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests,
 	}
-	e.Retryable = resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests
-	if retryAfter, ok := parseRetryAfter(resp.Header); ok {
-		e.retryAfter = retryAfter
+	if d, ok := parseRetryAfter(resp.Header); ok {
+		e.retryAfter = d
 	}
 	return e
 }
 
-// parseRetryAfter reads Retry-After in its two RFC 9110 forms:
-// non-negative delta-seconds or HTTP-date.
 func parseRetryAfter(h http.Header) (time.Duration, bool) {
 	v := strings.TrimSpace(h.Get("Retry-After"))
 	if v == "" {
@@ -392,14 +362,57 @@ func isDigits(s string) bool {
 	return len(s) > 0
 }
 
-// logAttempt logs one attempt's outcome: failures at warn, everything
-// else at debug so a hot client does not flood the access log.
 func logAttempt(ctx context.Context, method string, u *url.URL, attempt int, status int, dur time.Duration, err error) {
-	args := []any{"method", method, "url", u.Redacted(), "attempt", attempt,
-		"status", status, "dur_ms", dur.Milliseconds()}
+	l := obs.Log(ctx)
 	if err != nil {
-		obs.Log(ctx).Warn("httpclient", append(args, "err", err)...)
+		l.Warn("httpclient", "method", method, "url", u.Redacted(), "attempt", attempt,
+			"status", status, "dur_ms", dur.Milliseconds(), "err", err)
 		return
 	}
-	obs.Log(ctx).Debug("httpclient", args...)
+	if l.Enabled(ctx, slog.LevelDebug) {
+		l.Debug("httpclient", "method", method, "url", u.Redacted(), "attempt", attempt,
+			"status", status, "dur_ms", dur.Milliseconds())
+	}
+}
+
+var defaultClient = New(Config{})
+
+func Get(ctx context.Context, u string, args ...any) *Request {
+	return defaultClient.Get(ctx, u, args...)
+}
+func Post(ctx context.Context, u string, args ...any) *Request {
+	return defaultClient.Post(ctx, u, args...)
+}
+func Put(ctx context.Context, u string, args ...any) *Request {
+	return defaultClient.Put(ctx, u, args...)
+}
+func Patch(ctx context.Context, u string, args ...any) *Request {
+	return defaultClient.Patch(ctx, u, args...)
+}
+func Delete(ctx context.Context, u string, args ...any) *Request {
+	return defaultClient.Delete(ctx, u, args...)
+}
+
+// Do sends a request on the default client.
+func Do(ctx context.Context, method, u string, body any) (*Response, error) {
+	r := defaultClient.Req(ctx, method, u)
+	switch b := body.(type) {
+	case nil:
+	case url.Values:
+		r.FormValues(b)
+	case []byte:
+		r.Body(bytes.NewReader(b))
+	default:
+		r.JSONBody(b)
+	}
+	return r.Do()
+}
+
+// Pool runs the requests concurrently and returns the first error.
+func Pool(ctx context.Context, reqs ...func(ctx context.Context) error) error {
+	fns := make([]task.Func, len(reqs))
+	for i, f := range reqs {
+		fns[i] = f
+	}
+	return task.Run(ctx, fns...)
 }

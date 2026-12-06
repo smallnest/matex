@@ -1,78 +1,129 @@
-// Package feature is the service's feature-flag switchboard: named boolean
-// flags that turn a code path on or off per deployment without a rebuild.
+// Package feature provides process-wide boolean feature flags evaluated via
+// lock-free immutable atomic snapshots.
 //
-//	func init() {
-//		feature.Register(feature.Flag{Name: "new-checkout", Default: false})
-//	}
-//
-//	if feature.Enabled("new-checkout") {
-//		return s.checkoutV2(ctx, in)
-//	}
-//	return s.checkoutV1(ctx, in)
-//
-// Values are resolved per call, highest priority first:
-//
-//	runtime   Set(name, true)             — an operator switch, lasts this process
-//	env       FEATURE_NEW_CHECKOUT=true   — per-deployment override
-//	config    feature: {new-checkout: on} — in config.yaml, loaded by verticle
-//	registry  the Flag's Default            — unknown flags are off
-//
-// The package deliberately does not persist or propagate flags: changes take
-// effect in one process. A flag service is a deployment concern; this is the
-// in-process seam that any such system can drive through Set.
+// Resolution priority (highest to lowest):
+//  1. runtime: feature.Set(name, on)
+//  2. env:     FEATURE_<NAME> (evaluated live per lookup so tests / exec overrides work)
+//  3. config:  feature.Configure(...) from config.yaml
+//  4. default: Flag{Name, Default} registered via Register or passed inline
 package feature
 
 import (
 	"errors"
+	"maps"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
-// Flag declares a feature flag. Default applies when nothing overrides it.
+// Flag declares a feature flag with a fallback Default.
 type Flag struct {
 	Name    string
 	Default bool
 }
 
+type snapshot struct {
+	flags   map[string]bool
+	runtime map[string]bool
+	config  map[string]bool
+	envKeys map[string]string
+}
+
 var (
-	mu      sync.RWMutex
-	flags   = map[string]bool{} // Default values, from Register
-	runtime = map[string]bool{} // from Set
-	config  = map[string]bool{} // from Configure
+	writeMu sync.Mutex
+	snapPtr atomic.Pointer[snapshot]
 )
 
-// Register declares flags and their defaults. Registering the same name again
-// updates its default and keeps any values already set.
+func init() {
+	snapPtr.Store(&snapshot{
+		flags:   map[string]bool{},
+		runtime: map[string]bool{},
+		config:  map[string]bool{},
+		envKeys: map[string]string{},
+	})
+}
+
+func cloneMap(m map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(m))
+	maps.Copy(out, m)
+	return out
+}
+
+func cloneStrings(m map[string]string) map[string]string {
+	out := make(map[string]string, len(m))
+	maps.Copy(out, m)
+	return out
+}
+
+// Register declares flags and their defaults (case-insensitive), keeping overrides.
 func Register(fs ...Flag) {
-	mu.Lock()
-	defer mu.Unlock()
+	writeMu.Lock()
+	defer writeMu.Unlock()
+
+	cur := snapPtr.Load()
+	next := &snapshot{
+		flags:   cloneMap(cur.flags),
+		runtime: cur.runtime,
+		config:  cur.config,
+		envKeys: cloneStrings(cur.envKeys),
+	}
 	for _, f := range fs {
-		flags[f.Name] = f.Default
+		k := strings.ToLower(f.Name)
+		next.flags[k] = f.Default
+		if _, ok := next.envKeys[k]; !ok {
+			next.envKeys[k] = envName(k)
+		}
 	}
+	snapPtr.Store(next)
 }
 
-// Set flips a flag at runtime. The strongest override; Set is the hook a
-// control plane or admin endpoint calls.
+// Set overrides a flag at runtime (highest precedence).
 func Set(name string, on bool) {
-	mu.Lock()
-	defer mu.Unlock()
-	runtime[name] = on
-}
+	writeMu.Lock()
+	defer writeMu.Unlock()
 
-// Configure replaces the values loaded from configuration. verticle.Run
-// calls it once at startup with the framework's `feature:` section.
-func Configure(values map[string]bool) {
-	mu.Lock()
-	defer mu.Unlock()
-	config = make(map[string]bool, len(values))
-	for k, v := range values {
-		config[strings.ToLower(k)] = v
+	k := strings.ToLower(name)
+	cur := snapPtr.Load()
+	rt := cloneMap(cur.runtime)
+	rt[k] = on
+	envKeys := cur.envKeys
+	if _, ok := envKeys[k]; !ok {
+		envKeys = cloneStrings(envKeys)
+		envKeys[k] = envName(k)
 	}
+	snapPtr.Store(&snapshot{
+		flags:   cur.flags,
+		runtime: rt,
+		config:  cur.config,
+		envKeys: envKeys,
+	})
 }
 
-// Enabled reports whether the flag is on under the current overrides. A
-// flag nobody registered is off unless it was set explicitly by name.
+// Configure replaces the config-file layer (called at startup by verticle).
+func Configure(values map[string]bool) {
+	writeMu.Lock()
+	defer writeMu.Unlock()
+
+	cur := snapPtr.Load()
+	cfg := make(map[string]bool, len(values))
+	envKeys := cloneStrings(cur.envKeys)
+	for raw, v := range values {
+		k := strings.ToLower(raw)
+		cfg[k] = v
+		if _, ok := envKeys[k]; !ok {
+			envKeys[k] = envName(k)
+		}
+	}
+	snapPtr.Store(&snapshot{
+		flags:   cur.flags,
+		runtime: cur.runtime,
+		config:  cfg,
+		envKeys: envKeys,
+	})
+}
+
+// Enabled reports whether the named flag is active (default false if unknown).
 func Enabled(name string) bool {
 	if on, ok := lookup(name); ok {
 		return on
@@ -80,45 +131,53 @@ func Enabled(name string) bool {
 	return false
 }
 
-// Enabled reports whether the flag is on under the current overrides. A
-// Flag value carries its own default, so it answers even before (or
-// without) Register.
+// Enabled reports whether f is active, falling back to f.Default when unset.
 func (f Flag) Enabled() bool {
 	if on, ok := lookup(f.Name); ok {
 		return on
 	}
-	// lookup misses only when nobody registered or set it, so the Flag's
-	// own default is the answer.
 	return f.Default
 }
 
-// lookup resolves name along the priority chain; ok is false when nothing
-// knows the flag.
 func lookup(name string) (on, ok bool) {
-	name = strings.ToLower(name)
-	mu.RLock()
-	defer mu.RUnlock()
-	if v, ok := runtime[name]; ok {
+	snap := snapPtr.Load()
+	key := lowerFast(name)
+
+	if v, has := snap.runtime[key]; has {
 		return v, true
 	}
-	// Read the environment on every call, not at Configure time: tests use
-	// t.Setenv, and an operator may export a flag before exec.
-	if v, ok := os.LookupEnv(envName(name)); ok {
+	envKey, cached := snap.envKeys[key]
+	if !cached {
+		envKey = envName(key)
+	}
+	if v, has := os.LookupEnv(envKey); has {
 		if b, err := parseBool(v); err == nil {
 			return b, true
 		}
 	}
-	if v, ok := config[name]; ok {
+	if v, has := snap.config[key]; has {
 		return v, true
 	}
-	v, ok := flags[name]
-	return v, ok
+	v, has := snap.flags[key]
+	return v, has
 }
 
-// envName maps a flag name to its environment variable: FEATURE_<NAME>, upper-
-// cased with every non-alphanumeric character replaced by "_".
+func lowerFast(s string) string {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			return strings.ToLower(s)
+		}
+		if c >= 0x80 {
+			return strings.ToLower(s)
+		}
+	}
+	return s
+}
+
 func envName(name string) string {
 	var b strings.Builder
+	b.Grow(len("FEATURE_") + len(name))
 	b.WriteString("FEATURE_")
 	for _, r := range strings.ToUpper(name) {
 		if (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
@@ -130,8 +189,6 @@ func envName(name string) string {
 	return b.String()
 }
 
-// parseBool accepts the spellings an operator is likely to type, so a value
-// like "yes" is not silently ignored.
 func parseBool(s string) (bool, error) {
 	switch strings.ToLower(strings.TrimSpace(s)) {
 	case "1", "true", "on", "yes", "y", "enabled":
@@ -142,11 +199,13 @@ func parseBool(s string) (bool, error) {
 	return false, errors.New("feature: value is not a boolean")
 }
 
-// reset forgets everything; tests use it to isolate cases.
 func reset() {
-	mu.Lock()
-	defer mu.Unlock()
-	flags = map[string]bool{}
-	runtime = map[string]bool{}
-	config = map[string]bool{}
+	writeMu.Lock()
+	defer writeMu.Unlock()
+	snapPtr.Store(&snapshot{
+		flags:   map[string]bool{},
+		runtime: map[string]bool{},
+		config:  map[string]bool{},
+		envKeys: map[string]string{},
+	})
 }

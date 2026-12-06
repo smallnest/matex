@@ -62,11 +62,13 @@ func main() {
 	fmt.Printf("usage in=%d out=%d total=%d\n", resp.Usage.InputTokens, resp.Usage.OutputTokens, resp.Usage.TotalTokens)
 
 	fmt.Println("== ChatStream（流式）==")
-	ch, err := c.ChatStream(context.Background(), req)
+	stream, err := c.ChatStream(context.Background(), req)
 	if err != nil {
 		fatalf("ChatStream: %v", err)
 	}
-	for ev := range ch {
+	defer stream.Close()
+	for stream.Next() {
+		ev := stream.Event()
 		switch ev.Kind {
 		case llm.EventText:
 			fmt.Print(ev.Text)
@@ -76,9 +78,10 @@ func main() {
 			fmt.Printf("\n[usage] in=%d out=%d total=%d\n", ev.Usage.InputTokens, ev.Usage.OutputTokens, ev.Usage.TotalTokens)
 		case llm.EventDone:
 			fmt.Printf("[done] finish=%s\n", ev.Stop)
-		case llm.EventError:
-			fatalf("stream: %v", ev.Err)
 		}
+	}
+	if err := stream.Err(); err != nil {
+		fatalf("stream: %v", err)
 	}
 
 	// 3. Jev 决策问答：System One 协议，带类型的问题（choice / score）。

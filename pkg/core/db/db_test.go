@@ -290,3 +290,95 @@ func TestQuerierSealsTheSurface(t *testing.T) {
 		t.Fatal("a *Tx is not a Querier")
 	}
 }
+
+func TestNestedDBWithTxAutoSavepointAndTxFrom(t *testing.T) {
+	ctx := t.Context()
+	d := sqliteTestDB(t)
+	if _, err := d.Exec(ctx, `CREATE TABLE items (id INTEGER PRIMARY KEY)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := TxFrom(ctx); ok {
+		t.Fatal("TxFrom should be false outside a transaction")
+	}
+
+	err := d.WithTx(ctx, func(ctx context.Context, tx *Tx) error {
+		got, ok := TxFrom(ctx)
+		if !ok || got != tx {
+			t.Fatal("TxFrom did not return active *Tx")
+		}
+		if _, err := tx.Exec(ctx, `INSERT INTO items (id) VALUES (?)`, 1); err != nil {
+			return err
+		}
+		innerErr := d.WithTx(ctx, func(ctx context.Context, tx2 *Tx) error {
+			if _, err := tx2.Exec(ctx, `INSERT INTO items (id) VALUES (?)`, 2); err != nil {
+				return err
+			}
+			return errors.New("rollback savepoint")
+		})
+		if innerErr == nil {
+			t.Fatal("expected inner error")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("outer WithTx: %v", err)
+	}
+	n, err := d.QueryScalar[int64](ctx, `SELECT COUNT(*) FROM items`)
+	if err != nil || n != 1 {
+		t.Fatalf("count = %d, %v; want 1", n, err)
+	}
+}
+
+func TestRebindPostgresEdgeCasesAndSplitSQL(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{`SELECT E'it\'s ?' FROM t WHERE a = ?`, `SELECT E'it\'s ?' FROM t WHERE a = $1`},
+		{`SELECT $$body ? here$$, ?`, `SELECT $$body ? here$$, $1`},
+		{`SELECT $tag$? inside$tag$, ?`, `SELECT $tag$? inside$tag$, $1`},
+		{`SELECT data ?| array['a'] AND data ?& array['b'] FROM t WHERE id = ?`, `SELECT data ?| array['a'] AND data ?& array['b'] FROM t WHERE id = $1`},
+		{"SELECT `literal` WHERE x = ?", "SELECT `literal` WHERE x = $1"},
+	}
+	for _, c := range cases {
+		if got := rebind(Postgres, c.in); got != c.want {
+			t.Errorf("rebind(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+
+	stmts := splitSQL("CREATE TABLE a (x TEXT DEFAULT 'a;b'); -- semi;colon\n/* ; */ INSERT INTO a VALUES ('c;d');")
+	if len(stmts) != 2 {
+		t.Fatalf("splitSQL got %d stmts: %v", len(stmts), stmts)
+	}
+}
+
+func TestEnsureSchemaIdempotent(t *testing.T) {
+	ctx := t.Context()
+	d := sqliteTestDB(t)
+	tables := []string{`CREATE TABLE IF NOT EXISTS logs (id INTEGER PRIMARY KEY, kind TEXT)`}
+	indexes := []IndexDDL{{Name: "idx_logs_kind", Table: "logs", DDL: `CREATE INDEX IF NOT EXISTS idx_logs_kind ON logs(kind)`}}
+	for range 2 {
+		if err := EnsureSchema(ctx, d, tables, indexes); err != nil {
+			t.Fatalf("EnsureSchema: %v", err)
+		}
+	}
+}
+
+func BenchmarkQueryAll(b *testing.B) {
+	ctx := b.Context()
+	d, err := Open(ctx, Config{Driver: SQLite, DSN: "file:" + filepath.Join(b.TempDir(), "bench.db")})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = d.Close() }()
+	_, _ = d.Exec(ctx, `CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, score INTEGER, active BOOLEAN, created_at TEXT)`)
+	for i := range 200 {
+		_, _ = d.Exec(ctx, `INSERT INTO users (id, name, score, active, created_at) VALUES (?, ?, ?, ?, ?)`,
+			i+1, "user", i, true, "2026-01-02T03:04:05Z")
+	}
+	b.ResetTimer()
+	b.ReportAllocs()
+	for b.Loop() {
+		rows, err := d.QueryAll[userRow](ctx, `SELECT id, name, score, active, created_at FROM users`)
+		if err != nil || len(rows) != 200 {
+			b.Fatalf("query: %d, %v", len(rows), err)
+		}
+	}
+}

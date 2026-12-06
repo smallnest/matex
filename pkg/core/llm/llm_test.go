@@ -177,8 +177,9 @@ func TestToAnthropic(t *testing.T) {
 func TestToAnthropicToolChoice(t *testing.T) {
 	tools := []Tool{{Name: "get_weather", Description: "weather"}}
 	r := Request{Model: "m", ToolChoice: "required", Tools: tools, Messages: []Message{{Role: "user", Content: "hi"}}}
-	if tc := decode(t, conv(t, r.ToAnthropic))["tool_choice"]; tc != "any" {
-		t.Fatalf("required maps to %v, want \"any\"", tc)
+	tc := decode(t, conv(t, r.ToAnthropic))["tool_choice"].(map[string]any)
+	if tc["type"] != "any" {
+		t.Fatalf("required maps to %v, want {type: any}", tc)
 	}
 	r.ToolChoice = "name:get_weather"
 	got := decode(t, conv(t, r.ToAnthropic))["tool_choice"].(map[string]any)
@@ -479,13 +480,17 @@ func TestChatUnsupportedProtocol(t *testing.T) {
 
 // ---- end to end: streaming ------------------------------------------------------
 
-// drain collects all events until the channel closes; a missing EventDone is a
-// failure. The EventDone is the last element, so its Stop is events' final word.
-func drain(t *testing.T, ch <-chan Event) []Event {
+// drain collects all events until the stream ends; a missing EventDone or non-nil
+// stream.Err() is a failure.
+func drain(t *testing.T, s *Stream) []Event {
 	t.Helper()
+	defer s.Close()
 	var out []Event
-	for ev := range ch {
-		out = append(out, ev)
+	for s.Next() {
+		out = append(out, s.Event())
+	}
+	if err := s.Err(); err != nil {
+		t.Fatalf("stream error: %v", err)
 	}
 	if len(out) == 0 || out[len(out)-1].Kind != EventDone {
 		t.Fatalf("stream must end with EventDone, got %+v", out)
@@ -526,11 +531,11 @@ func TestChatStream(t *testing.T) {
 	defer srv.Close()
 
 	c := New(WithBaseURL(srv.URL), WithModel("m"))
-	ch, err := c.ChatStream(context.Background(), Request{Messages: []Message{{Role: "user", Content: "hi"}}})
+	s, err := c.ChatStream(context.Background(), Request{Messages: []Message{{Role: "user", Content: "hi"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	evs := drain(t, ch)
+	evs := drain(t, s)
 	if got := collectText(evs); got != "Hello" {
 		t.Fatalf("text = %q", got)
 	}
@@ -560,11 +565,11 @@ func TestAnthropicStream(t *testing.T) {
 	defer srv.Close()
 
 	c := New(WithBaseURL(srv.URL), WithAPIKey("k"), WithProtocol(ProtocolAnthropic), WithModel("m"))
-	ch, err := c.ChatStream(context.Background(), Request{Messages: []Message{{Role: "user", Content: "hi"}}})
+	s, err := c.ChatStream(context.Background(), Request{Messages: []Message{{Role: "user", Content: "hi"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	evs := drain(t, ch)
+	evs := drain(t, s)
 	if got := collectText(evs); got != "Hello" {
 		t.Fatalf("text = %q", got)
 	}
@@ -588,11 +593,11 @@ func TestResponsesStream(t *testing.T) {
 	defer srv.Close()
 
 	c := New(WithBaseURL(srv.URL), WithProtocol(ProtocolResponses), WithModel("m"))
-	ch, err := c.ChatStream(context.Background(), Request{Messages: []Message{{Role: "user", Content: "hi"}}})
+	s, err := c.ChatStream(context.Background(), Request{Messages: []Message{{Role: "user", Content: "hi"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	evs := drain(t, ch)
+	evs := drain(t, s)
 	if got := collectText(evs); got != "Hello" {
 		t.Fatalf("text = %q", got)
 	}
@@ -616,11 +621,11 @@ func TestGeminiStream(t *testing.T) {
 	defer srv.Close()
 
 	c := New(WithBaseURL(srv.URL), WithAPIKey("k"), WithProtocol(ProtocolGemini), WithModel("m"))
-	ch, err := c.ChatStream(context.Background(), Request{Messages: []Message{{Role: "user", Content: "hi"}}})
+	s, err := c.ChatStream(context.Background(), Request{Messages: []Message{{Role: "user", Content: "hi"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	evs := drain(t, ch)
+	evs := drain(t, s)
 	if got := collectText(evs); got != "Hello" {
 		t.Fatalf("text = %q", got)
 	}
@@ -648,13 +653,17 @@ func TestGeminiStreamUsesStreamEndpoint(t *testing.T) {
 
 	c := New(WithBaseURL(srv.URL), WithProtocol(ProtocolGemini), WithModel("m"))
 	ctx, cancel := context.WithCancel(context.Background())
-	ch, err := c.ChatStream(ctx, Request{Messages: []Message{{Role: "user", Content: "hi"}}})
+	s, err := c.ChatStream(ctx, Request{Messages: []Message{{Role: "user", Content: "hi"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	<-ch     // one text event
+	defer s.Close()
+	if !s.Next() { // one text event
+		t.Fatalf("expected text event, err=%v", s.Err())
+	}
 	cancel() // abort
-	<-ch     // stream closes with an error or done
+	for s.Next() {
+	}
 	if gotPath != "/models/m:streamGenerateContent" {
 		t.Fatalf("path = %q", gotPath)
 	}
@@ -701,20 +710,20 @@ func TestStreamIsNotCutByClientTimeout(t *testing.T) {
 	defer srv.Close()
 
 	c := New(WithBaseURL(srv.URL), WithModel("m"), WithTimeout(100*time.Millisecond))
-	ch, err := c.ChatStream(context.Background(), Request{Messages: []Message{{Role: "user", Content: "hi"}}})
+	s, err := c.ChatStream(context.Background(), Request{Messages: []Message{{Role: "user", Content: "hi"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer StopStream(ch)
+	defer s.Close()
 	ticks := 0
 	start := time.Now()
-	for ev := range ch {
-		switch ev.Kind {
-		case EventText:
+	for s.Next() {
+		if s.Event().Kind == EventText {
 			ticks++
-		case EventError:
-			t.Fatalf("stream cut after %d chunks at %v (~300ms > 100ms timeout): %v", ticks, time.Since(start), ev.Err)
 		}
+	}
+	if err := s.Err(); err != nil {
+		t.Fatalf("stream cut after %d chunks at %v (~300ms > 100ms timeout): %v", ticks, time.Since(start), err)
 	}
 	if ticks != 5 {
 		t.Fatalf("received %d of 5 chunks", ticks)
@@ -834,5 +843,93 @@ func TestChatRetryStopsOnCancel(t *testing.T) {
 	}
 	if d := time.Since(start); d > 2*time.Second {
 		t.Fatalf("retried past the deadline: %v", d)
+	}
+}
+
+func TestProtocolEdgeFixes(t *testing.T) {
+	// 1. Responses prefers call_id over id in output and stream.
+	resp, err := ParseResponses([]byte(`{"status":"completed","output":[{"type":"function_call","id":"fc_item","call_id":"call_123","name":"fn","arguments":"{}"}]}`))
+	if err != nil || len(resp.ToolCalls) != 1 || resp.ToolCalls[0].ID != "call_123" {
+		t.Fatalf("ParseResponses call_id = %+v, err=%v", resp, err)
+	}
+
+	// 2. Responses response.failed surfaces stream.Err().
+	srv := sseServer(t, sseData(`{"type":"response.failed","response":{"error":{"message":"rate limited"}}}`))
+	defer srv.Close()
+	c := New(WithBaseURL(srv.URL), WithProtocol(ProtocolResponses), WithModel("m"))
+	st, err := c.ChatStream(context.Background(), Request{Messages: []Message{{Role: "user", Content: "hi"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for st.Next() {
+	}
+	if st.Err() == nil || !strings.Contains(st.Err().Error(), "rate limited") {
+		t.Fatalf("response.failed Err = %v, want rate limited", st.Err())
+	}
+	_ = st.Close()
+
+	// 3. Anthropic content_block_start.input preserved without input_json_delta.
+	asrv := sseServer(t, strings.Join([]string{
+		sseData(`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu1","name":"weather","input":{"city":"tokyo"}}}`),
+		sseData(`{"type":"message_stop"}`),
+	}, ""))
+	defer asrv.Close()
+	ac := New(WithBaseURL(asrv.URL), WithProtocol(ProtocolAnthropic), WithModel("m"))
+	ast, err := ac.ChatStream(context.Background(), Request{Messages: []Message{{Role: "user", Content: "hi"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	evs := drain(t, ast)
+	if calls := collectCalls(evs); len(calls) != 1 || calls[0].Arguments != `{"city":"tokyo"}` {
+		t.Fatalf("Anthropic start.input calls = %+v", calls)
+	}
+
+	// 4. Gemini preserves 0.0 temperature, functionCall.id, and escapes model in path.
+	req := Request{Model: "m", Temperature: ptr(0.0), Messages: []Message{{Role: "user", Content: "hi"}}}
+	gemWire, err := req.ToGemini()
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsedGem, err := (geminiAdapter{}).parseRequest(gemWire)
+	if err != nil || parsedGem.Temperature == nil || *parsedGem.Temperature != 0.0 {
+		t.Fatalf("Gemini zero temp round-trip = %+v, err=%v", parsedGem, err)
+	}
+	if p := (geminiAdapter{}).path(Request{Model: "gemini/1.5 pro"}); !strings.Contains(p, "gemini%2F1.5%20pro") {
+		t.Fatalf("Gemini escaped path = %q", p)
+	}
+
+	// 5. Host inference does not match path containing "anthropic".
+	if got := inferProtocol("https://proxy.example.com/anthropic-compat/v1"); got != ProtocolChat {
+		t.Fatalf("path match leaked protocol: %q", got)
+	}
+
+	// 6. jevConfidence empty map returns 0.
+	if got := jevConfidence(map[string]any{}); got != 0 {
+		t.Fatalf("jevConfidence({}) = %v, want 0", got)
+	}
+
+	// 7. SSE event at EOF without trailing newline is not dropped.
+	eofSSE := newSSE(strings.NewReader(`data: {"ok":true}`))
+	frame, ok, err := eofSSE.next()
+	if err != nil || !ok || string(frame) != `{"ok":true}` {
+		t.Fatalf("EOF SSE = (%q, %v, %v)", frame, ok, err)
+	}
+}
+
+func BenchmarkSSEStream(b *testing.B) {
+	payload := strings.Repeat(sseData(`{"choices":[{"delta":{"content":"hello "}}]}`), 50) + sseData("[DONE]")
+	b.ReportAllocs()
+	for b.Loop() {
+		s := newSSE(strings.NewReader(payload))
+		step := (chatAdapter{}).newStepper(s)
+		for {
+			_, more, err := step()
+			if err != nil {
+				b.Fatal(err)
+			}
+			if !more {
+				break
+			}
+		}
 	}
 }

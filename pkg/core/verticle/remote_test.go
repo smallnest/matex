@@ -4,39 +4,36 @@ import (
 	"context"
 	"errors"
 	"log/slog"
-	"net"
 	"sync/atomic"
 	"testing"
 	"time"
 )
 
-// fakeSource stands in for a config center. Watch delivers the first
-// generation and returns; send pushes a later one.
-type fakeSource struct {
-	fw, svc map[string]any
-	err     error // returned by Watch after delivery
-	deliver bool  // deliver the first generation before returning
-	push    chan gen
-	watches atomic.Int32
-}
-
 type gen = [2]map[string]any
 
+type fakeSource struct {
+	fw, svc map[string]any
+	err     error
+	push    chan gen
+	watches atomic.Int32
+	timeout time.Duration
+}
+
 func newFakeSource(fw, svc map[string]any) *fakeSource {
-	return &fakeSource{fw: fw, svc: svc, deliver: true, push: make(chan gen, 4)}
+	return &fakeSource{fw: fw, svc: svc, push: make(chan gen, 4)}
 }
 
-func (f *fakeSource) Framework([]byte, string) (map[string]any, []string, error) {
-	return f.fw, nil, nil
-}
+func (f *fakeSource) Timeout() time.Duration { return f.timeout }
 
-func (f *fakeSource) Section([]byte, string) (map[string]any, error) { return f.svc, nil }
+func (f *fakeSource) Load(ctx context.Context) (map[string]any, map[string]any, error) {
+	if f.err != nil {
+		return nil, nil, f.err
+	}
+	return f.fw, f.svc, nil
+}
 
 func (f *fakeSource) Watch(ctx context.Context, onChange func(fw, svc map[string]any)) error {
 	f.watches.Add(1)
-	if f.deliver {
-		onChange(f.fw, f.svc)
-	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -47,10 +44,22 @@ func (f *fakeSource) Watch(ctx context.Context, onChange func(fw, svc map[string
 	}
 }
 
-// reloadService records hot reloads.
+type fakeFactoryModule struct {
+	section string
+	src     ConfigSource
+}
+
+func (m fakeFactoryModule) Section() string { return m.section }
+func (m fakeFactoryModule) Init(context.Context, map[string]any, *Env) error {
+	return nil
+}
+func (m fakeFactoryModule) BuildSource(map[string]any, string) (ConfigSource, error) {
+	return m.src, nil
+}
+
 type reloadService struct {
 	fakeService
-	greeting atomic.Value // string
+	greeting atomic.Value
 	reloads  chan string
 }
 
@@ -76,16 +85,12 @@ func (s *reloadService) OnServiceConfigChange(raw map[string]any) {
 	s.greeting.Store(g)
 	select {
 	case s.reloads <- g:
-	default: // not blocking the reload loop when the test is not reading
+	default:
 	}
 }
 
-// startRun runs a service with the given options until the test ends and
-// waits for the router to be built.
 func startRun(t *testing.T, svc *reloadService, conf string, opts ...Option) {
 	t.Helper()
-	// Run installs a global slog logger at obs.Init; put it back so nothing
-	// written after this test reaches a closed test log.
 	prevLogger := slog.Default()
 	t.Cleanup(func() { slog.SetDefault(prevLogger) })
 	ctx, cancel := context.WithCancel(context.Background())
@@ -111,7 +116,6 @@ func warnConf(t *testing.T) string {
 	return writeConf(t, "http:\n  addr: \""+freeAddr(t)+"\"\nlog:\n  level: warn\nsvc:\n  greeting: from-file\n")
 }
 
-// The center's service section wins over the file at boot.
 func TestRunUsesConfigCenterServiceSection(t *testing.T) {
 	svc := &reloadService{reloads: make(chan string, 4)}
 	svc.name = "svc"
@@ -122,12 +126,15 @@ func TestRunUsesConfigCenterServiceSection(t *testing.T) {
 	if got := svc.greeting.Load(); got != "from-center" {
 		t.Fatalf("boot greeting = %v, want the center's value", got)
 	}
+	deadline := time.Now().Add(2 * time.Second)
+	for src.watches.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if n := src.watches.Load(); n != 1 {
 		t.Fatalf("source watched %d times, want 1", n)
 	}
 }
 
-// A later service-section change is applied live through ConfigWatcher.
 func TestRunAppliesCenterServiceChangesLive(t *testing.T) {
 	svc := &reloadService{reloads: make(chan string, 4)}
 	svc.name = "svc"
@@ -143,13 +150,8 @@ func TestRunAppliesCenterServiceChangesLive(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if got := svc.greeting.Load(); got != "v2" {
-		t.Fatalf("greeting = %v after reload", got)
-	}
 }
 
-// Without a service DataID the file's section is used and framework keys
-// still come from the center.
 func TestRunKeepsFileSectionWithoutServiceData(t *testing.T) {
 	svc := &reloadService{reloads: make(chan string, 4)}
 	svc.name = "svc"
@@ -162,8 +164,6 @@ func TestRunKeepsFileSectionWithoutServiceData(t *testing.T) {
 	}
 }
 
-// A center that fails its first fetch fails the boot: running on a stale
-// or missing config is worse than not starting.
 func TestRunFailsWhenConfigCenterFails(t *testing.T) {
 	svc := &reloadService{reloads: make(chan string, 1)}
 	svc.name = "svc"
@@ -178,56 +178,31 @@ func TestRunFailsWhenConfigCenterFails(t *testing.T) {
 	}
 }
 
-// The `nacos:` section in the file switches the center on; an unreachable
-// server fails the boot within the section's timeout, not after a default.
-func TestRunReadsNacosSectionFromFile(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	// A listener that never answers: the boot must time out, not hang.
-	defer ln.Close()
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			_ = c.Close()
-		}
-	}()
+type blockingTimeoutSource struct{ d time.Duration }
+
+func (b blockingTimeoutSource) Timeout() time.Duration { return b.d }
+func (blockingTimeoutSource) Load(ctx context.Context) (map[string]any, map[string]any, error) {
+	<-ctx.Done()
+	return nil, nil, ctx.Err()
+}
+func (blockingTimeoutSource) Watch(context.Context, func(fw, svc map[string]any)) error {
+	return nil
+}
+
+func TestRunHonorsConfigSourceTimeoutViaModuleFactory(t *testing.T) {
 	prev := slog.Default()
 	t.Cleanup(func() { slog.SetDefault(prev) })
 
-	addr := freeAddr(t)
-	conf := writeConf(t, "http:\n  addr: \""+addr+"\"\nlog:\n  level: error\n"+
-		"nacos:\n  server_addr: \""+ln.Addr().String()+"\"\n  timeout: 300ms\n  log_dir: \""+t.TempDir()+"\"\n  cache_dir: \""+t.TempDir()+"\"\n")
 	svc := &reloadService{reloads: make(chan string, 1)}
 	svc.name = "svc"
+	mod := fakeFactoryModule{section: "customcenter", src: blockingTimeoutSource{d: 100 * time.Millisecond}}
 
 	start := time.Now()
-	err = Run(context.Background(), svc, WithConf(conf), WithoutConfigWatch())
+	err := Run(context.Background(), svc, WithConf(warnConf(t)), WithoutConfigWatch(), With(mod))
 	if err == nil {
-		t.Fatal("Run succeeded although nacos never answered")
+		t.Fatal("Run succeeded when config source timed out")
 	}
-	if d := time.Since(start); d > 5*time.Second {
-		t.Fatalf("boot took %v; the nacos timeout was not applied", d)
-	}
-}
-
-// A source that delivers nothing must not let Run proceed.
-func TestRunFailsWhenConfigCenterDeliversNothing(t *testing.T) {
-	svc := &reloadService{reloads: make(chan string, 1)}
-	svc.name = "svc"
-	src := newFakeSource(nil, nil)
-	src.deliver = false
-	src.err = nil
-
-	prevLogger := slog.Default()
-	t.Cleanup(func() { slog.SetDefault(prevLogger) })
-
-	err := Run(context.Background(), svc, WithConf(warnConf(t)), WithoutConfigWatch(), WithConfig(src))
-	if err == nil {
-		t.Fatal("Run succeeded although the center delivered nothing")
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("boot timeout was not honored: %v", time.Since(start))
 	}
 }

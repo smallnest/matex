@@ -32,6 +32,7 @@ import (
 	"github.com/smallnest/matex/pkg/core/config"
 	"github.com/smallnest/matex/pkg/core/errs"
 	"github.com/smallnest/matex/pkg/core/httpx"
+	"github.com/smallnest/matex/pkg/core/nacos"
 	"github.com/smallnest/matex/pkg/core/obs"
 	"github.com/smallnest/matex/pkg/core/verticle"
 )
@@ -108,7 +109,7 @@ func main() {
 	conf := flag.String("conf", "examples/nacos/config.yaml", "config file")
 	flag.Parse()
 
-	if err := verticle.Run(context.Background(), &nacosService{}, verticle.WithConf(*conf)); err != nil {
+	if err := verticle.Run(context.Background(), &nacosService{}, verticle.WithConf(*conf), verticle.With(nacos.Module())); err != nil {
 		fmt.Fprintln(os.Stderr, "fatal:", err)
 		os.Exit(1)
 	}

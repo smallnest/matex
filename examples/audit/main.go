@@ -75,10 +75,11 @@ type orderStore struct {
 	events   []audit.Event
 }
 
-func (o *orderStore) Write(_ context.Context, e audit.Event) {
+func (o *orderStore) Write(_ context.Context, e audit.Event) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.events = append(o.events, e)
+	return nil
 }
 
 func (o *orderStore) eventsCopy() []audit.Event {
@@ -105,7 +106,7 @@ func (s *auditService) refund(ctx context.Context, r *http.Request) (any, error)
 	done := s.store.refunded[id]
 	s.store.mu.Unlock()
 	if done {
-		audit.Record(ctx, audit.Event{
+		_ = audit.Record(ctx, audit.Event{
 			Actor: actor, Action: "order.refund", Resource: resource, Result: audit.Failure,
 			Detail: map[string]string{"reason": "already refunded"},
 		})
@@ -114,9 +115,11 @@ func (s *auditService) refund(ctx context.Context, r *http.Request) (any, error)
 	s.store.mu.Lock()
 	s.store.refunded[id] = true
 	s.store.mu.Unlock()
-	audit.Record(ctx, audit.Event{
+	if err := audit.Record(ctx, audit.Event{
 		Actor: actor, Action: "order.refund", Resource: resource, Result: audit.Success,
-	})
+	}); err != nil {
+		return nil, errs.Internal(50001, "audit write failed: %v", err)
+	}
 	return map[string]any{"refunded": id}, nil
 }
 

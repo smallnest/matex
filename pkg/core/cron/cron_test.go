@@ -187,6 +187,8 @@ func TestAddRejectsInvalidJobs(t *testing.T) {
 		job  Job
 	}{
 		{"no name", Job{Interval: time.Second, Run: run}},
+		{"negative interval", Job{Name: "x", Interval: -time.Second, Run: run}},
+		{"negative delay", Job{Name: "x", Delay: -time.Millisecond, Run: run}},
 		{"no schedule at all", Job{Name: "x", Run: run}},
 		{"zero interval", Job{Name: "x", Interval: 0, Run: run}},
 		{"no run", Job{Name: "x", Interval: time.Second}},
@@ -332,4 +334,34 @@ func TestOneShotRunsOnceAcrossInstances(t *testing.T) {
 	if got := runs.Load(); got != 1 {
 		t.Fatalf("the one-shot ran %d times across two replicas, want 1", got)
 	}
+}
+
+func TestAddRejectsDuplicateNames(t *testing.T) {
+	run := func(context.Context) error { return nil }
+	s := New(Config{})
+	s.Add(Job{Name: "dup", Interval: time.Second, Run: run})
+	defer func() {
+		if recover() == nil {
+			t.Fatal("expected panic on duplicate job name")
+		}
+	}()
+	s.Add(Job{Name: "dup", Interval: time.Second, Run: run})
+}
+
+func TestCronPanicDoesNotCrashScheduler(t *testing.T) {
+	var runs atomic.Int32
+	s := New(Config{})
+	s.Add(Job{
+		Name:       "flaky",
+		Interval:   5 * time.Millisecond,
+		RunOnStart: true,
+		Run: func(context.Context) error {
+			if runs.Add(1) == 1 {
+				panic("boom")
+			}
+			return nil
+		},
+	})
+	start(t, s)
+	waitFor(t, func() bool { return runs.Load() >= 3 })
 }

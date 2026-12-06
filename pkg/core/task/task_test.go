@@ -238,3 +238,26 @@ func TestGoAndWaitTwice(t *testing.T) {
 		t.Fatalf("fn ran %d times", calls.Load())
 	}
 }
+
+func TestTimeoutAttribution(t *testing.T) {
+	pctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+	defer cancel()
+	err := Timeout(pctx, time.Second, func(ctx context.Context) error {
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want DeadlineExceeded", err)
+	}
+	if err.Error() != context.DeadlineExceeded.Error() {
+		t.Fatalf("parent deadline should not be wrapped with inner duration: %v", err)
+	}
+
+	boom := errors.New("boom")
+	err = Timeout(context.Background(), time.Second, func(context.Context) error {
+		return boom
+	})
+	if !errors.Is(err, boom) {
+		t.Fatalf("err = %v, want %v", err, boom)
+	}
+}

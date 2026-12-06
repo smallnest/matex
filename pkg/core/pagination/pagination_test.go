@@ -5,6 +5,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -191,5 +192,13 @@ func TestEdgeGuards(t *testing.T) {
 	nullCursor := base64.RawURLEncoding.EncodeToString([]byte("null"))
 	if err := DecodeCursor(nullCursor); err == nil {
 		t.Fatal("DecodeCursor accepted null literal")
+	}
+	oversized := strings.Repeat("a", maxCursorLen+1)
+	if err := DecodeCursor(oversized, new(int)); err == nil {
+		t.Fatal("DecodeCursor accepted oversized cursor")
+	}
+	zeroPage := New([]int{1, 2}, 100, Params{Page: 0, PerPage: 10})
+	if zeroPage.Page != 1 || !zeroPage.HasMore {
+		t.Fatalf("New with Page 0 = %+v, want Page=1 HasMore=true", zeroPage)
 	}
 }

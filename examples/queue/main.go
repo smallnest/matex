@@ -24,6 +24,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/smallnest/matex/pkg/core/db"
 	"github.com/smallnest/matex/pkg/core/errs"
 	"github.com/smallnest/matex/pkg/core/httpx"
 	"github.com/smallnest/matex/pkg/core/obs"
@@ -92,7 +93,7 @@ func (s *queueService) Setup(ctx context.Context, env *verticle.Env) error {
 	if err := env.DecodeService(&s.cfg); err != nil {
 		return err
 	}
-	d, err := env.RequireDB()
+	d, err := db.Require(env)
 	if err != nil {
 		return err
 	}
@@ -196,7 +197,7 @@ func main() {
 	conf := flag.String("conf", "examples/queue/config.yaml", "config file")
 	flag.Parse()
 
-	if err := verticle.Run(context.Background(), &queueService{}, verticle.WithConf(*conf)); err != nil {
+	if err := verticle.Run(context.Background(), &queueService{}, verticle.WithConf(*conf), verticle.With(db.Module())); err != nil {
 		fmt.Fprintln(os.Stderr, "fatal:", err)
 		os.Exit(1)
 	}

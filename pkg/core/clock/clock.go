@@ -37,8 +37,12 @@ func With(ctx context.Context, c Clock) context.Context {
 	if c == nil {
 		return ctx
 	}
-	if rv := reflect.ValueOf(c); rv.Kind() == reflect.Pointer && rv.IsNil() {
-		return ctx
+	rv := reflect.ValueOf(c)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Func, reflect.Interface, reflect.Map, reflect.Slice, reflect.Chan:
+		if rv.IsNil() {
+			return ctx
+		}
 	}
 	return context.WithValue(ctx, clockKey{}, c)
 }

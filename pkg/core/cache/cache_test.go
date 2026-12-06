@@ -294,3 +294,21 @@ func TestReadFailureFallsBackToTheSource(t *testing.T) {
 		t.Fatalf("v = %q, loads = %d; want the loader to run again", v, loads)
 	}
 }
+
+func TestTypedNilClientAndTypedNilValue(t *testing.T) {
+	var nilRC *redis.Client
+	v, err := GetOrLoad(t.Context(), nilRC, "typed-nil", Config{TTL: time.Minute}, func(context.Context) (*string, error) {
+		return nil, nil
+	})
+	if err != nil || v != nil {
+		t.Fatalf("got (%v, %v), want (nil, nil)", v, err)
+	}
+
+	rc := redistest.Start(t)
+	v2, err := GetOrLoad(t.Context(), rc, "nil-ptr", Config{TTL: time.Minute}, func(context.Context) (*string, error) {
+		return nil, nil
+	})
+	if err != nil || v2 != nil {
+		t.Fatalf("with rc got (%v, %v), want (nil, nil)", v2, err)
+	}
+}

@@ -1,50 +1,23 @@
-// Package breaker stops a service from hammering a dependency that is
-// already failing.
-//
-// The classic three-state machine:
-//
-//	closed     traffic flows; consecutive failures trip it open
-//	open       every call fails fast for the cooldown, no load on the target
-//	half-open  one probe at a time is let through; enough successes close it
-//
-//	err := b.Do(ctx, func(ctx context.Context) error {
-//		return payments.Charge(ctx, order)
-//	})
-//	if errors.Is(err, breaker.ErrOpen) {
-//		return nil, errs.Unavailable(50302, "payment service is unavailable")
-//	}
-//
-// Two trip models are available. The default (Ratio set) is an error-ratio
-// window: when at least MinSamples calls happened in the last Window and
-// Ratio of them failed, the breaker opens — a handful of 5xx inside steady
-// traffic trips it while a few blips in low traffic do not. Leaving Ratio at
-// zero keeps the older model: Failures consecutive errors. With either model,
-// what counts as a failure defaults to server-side errors (errs kinds with an
-// HTTP status >= 500) and can be changed with IsFailure.
-//
-// Failing fast is the point: without it, every request in the fleet waits
-// out its own timeout against a service that cannot answer, and the
-// timeout queue becomes the outage.
+// Package breaker provides a thread-safe three-state circuit breaker supporting
+// both error-ratio sliding windows and consecutive failure thresholds.
 package breaker
 
 import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/smallnest/matex/pkg/core/errs"
 )
 
-// State is the breaker's state.
+// State represents the circuit state.
 type State int
 
 const (
-	// StateClosed lets traffic through.
 	StateClosed State = iota
-	// StateOpen rejects everything until the cooldown expires.
 	StateOpen
-	// StateHalfOpen lets a single probe through at a time.
 	StateHalfOpen
 )
 
@@ -61,41 +34,18 @@ func (s State) String() string {
 	}
 }
 
-// ErrOpen is returned instead of calling the function while the breaker is
-// open. Callers check it with errors.Is to tell "we did not even try" from
-// "we tried and it failed".
+// ErrOpen is returned without running fn while the circuit is open or saturated in half-open.
 var ErrOpen = errors.New("breaker: circuit is open")
 
-// Config configures a Breaker. Zero values take the documented defaults.
+// Config configures a Breaker.
 type Config struct {
-	// Failures is how many consecutive failures trip the breaker open. It
-	// is used only when Ratio is zero.
-	Failures int
-	// Successes is how many consecutive probe successes close it again.
-	Successes int
-	// Cooldown is how long the breaker stays open before probing.
-	Cooldown time.Duration
-	// Window is the look-back period of the error-ratio model. Enabling it
-	// (Ratio != 0) sets this to 60s when zero.
-	Window time.Duration
-	// Ratio is the error ratio (0..1] that trips the breaker open when at
-	// least MinSamples calls happened in Window. Zero keeps the
-	// consecutive-Failures model.
-	Ratio float64
-	// MinSamples is how many calls must be in the window before Ratio is
-	// evaluated, so one failure in a quiet period does not open it. It is
-	// used only with Ratio; zero means 20.
-	MinSamples int
-	// IsFailure classifies a call's error as a failure. Nil means: errors
-	// whose errs kind has an HTTP status >= 500, and non-matex errors
-	// (plain Go errors are treated as 5xx by errs). Client errors such as
-	// 400/404 are the caller's fault and do not count.
-	IsFailure func(error) bool
-	// OnStateChange is called on every transition, for logs and metrics.
-	// Report state changes from here (a breaker_state gauge etc.); the
-	// breaker itself has no metrics dependency.
-	// It runs while the breaker's lock is held: keep it short and do not
-	// call back into the Breaker.
+	Failures      int
+	Successes     int
+	Cooldown      time.Duration
+	Window        time.Duration
+	Ratio         float64
+	MinSamples    int
+	IsFailure     func(error) bool
 	OnStateChange func(from, to State)
 }
 
@@ -118,7 +68,7 @@ func (c Config) withDefaults() Config {
 		}
 	}
 	if c.IsFailure == nil {
-		c.IsFailure = defaultIsFailure
+		c.IsFailure = errs.IsServerError
 	}
 	if c.Successes <= 0 {
 		c.Successes = 2
@@ -129,31 +79,27 @@ func (c Config) withDefaults() Config {
 	return c
 }
 
-// Breaker is a circuit breaker. It is safe for concurrent use.
+type transition struct {
+	from, to State
+}
+
+// Breaker protects dependencies via a three-state state machine.
 type Breaker struct {
-	cfg Config
-	now func() time.Time // overridable in tests
+	cfg        Config
+	now        func() time.Time
+	atomicStat atomic.Int32
 
 	mu        sync.Mutex
 	state     State
 	failures  int
 	successes int
 	openedAt  time.Time
-	probing   bool // a half-open probe is in flight
+	probing   bool
+	probeGen  uint64
 	window    *ratioWindow
 }
 
-// defaultIsFailure counts server-side errors as failures. errs maps any
-// non-matex error to 500, so a plain error counts too.
-func defaultIsFailure(err error) bool {
-	if err == nil {
-		return false
-	}
-	status, _, _ := errs.Status(err)
-	return status >= 500
-}
-
-// New creates a breaker.
+// New creates a Breaker configured by cfg.
 func New(cfg Config) *Breaker {
 	cfg = cfg.withDefaults()
 	b := &Breaker{cfg: cfg, now: time.Now}
@@ -163,124 +109,144 @@ func New(cfg Config) *Breaker {
 	return b
 }
 
-// Do runs fn under the breaker's protection. It returns ErrOpen without
-// calling fn when the circuit is open; otherwise it returns fn's error and
-// records the outcome.
+// Do runs fn under the breaker's protection.
 func (b *Breaker) Do(ctx context.Context, fn func(context.Context) error) error {
-	if !b.allow() {
-		return ErrOpen
-	}
-	err := fn(ctx)
-	b.record(err)
+	_, err := DoValue(ctx, b, func(ctx context.Context) (struct{}, error) {
+		return struct{}{}, fn(ctx)
+	})
 	return err
 }
 
-// DoValue is Do for a function that returns a value.
+// DoValue runs fn returning T under the breaker's protection, safely recovering
+// probe state on panics and ignoring 4xx client errors by default.
 func DoValue[T any](ctx context.Context, b *Breaker, fn func(context.Context) (T, error)) (T, error) {
 	var zero T
-	if !b.allow() {
+	allowed, gen := b.allow()
+	if !allowed {
 		return zero, ErrOpen
 	}
+
+	completed := false
+	defer func() {
+		if !completed {
+			b.record(errors.New("breaker: panic"), gen)
+		}
+	}()
+
 	v, err := fn(ctx)
-	b.record(err)
+	completed = true
+	b.record(err, gen)
 	return v, err
 }
 
-// State reports the current state.
+// State returns the current breaker state via a lock-free atomic read.
 func (b *Breaker) State() State {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.state
+	return State(b.atomicStat.Load())
 }
 
-// allow decides whether a call may proceed, moving the breaker out of the
-// open state when the cooldown has elapsed.
-func (b *Breaker) allow() bool {
+func (b *Breaker) allow() (allowed bool, probeGen uint64) {
+	if b.atomicStat.Load() == int32(StateClosed) {
+		return true, 0
+	}
+
 	b.mu.Lock()
-	defer b.mu.Unlock()
+	var tr *transition
 	switch b.state {
 	case StateClosed:
-		return true
+		allowed = true
 	case StateOpen:
 		if b.now().Sub(b.openedAt) < b.cfg.Cooldown {
-			return false
+			allowed = false
+		} else {
+			tr = b.setStateLocked(StateHalfOpen)
+			b.probing = true
+			b.probeGen++
+			probeGen = b.probeGen
+			allowed = true
 		}
-		b.transition(StateHalfOpen)
-		b.probing = true
-		return true
-	default: // half-open
-		// One probe at a time: a burst of probes against a service that is
-		// still down is just the original outage again.
+	default: // StateHalfOpen
 		if b.probing {
-			return false
+			allowed = false
+		} else {
+			b.probing = true
+			b.probeGen++
+			probeGen = b.probeGen
+			allowed = true
 		}
-		b.probing = true
-		return true
 	}
+	b.mu.Unlock()
+
+	if tr != nil && b.cfg.OnStateChange != nil {
+		b.cfg.OnStateChange(tr.from, tr.to)
+	}
+	return allowed, probeGen
 }
 
-// record folds one call's outcome into the state machine.
-func (b *Breaker) record(err error) {
+func (b *Breaker) record(err error, gen uint64) {
 	failed := b.cfg.IsFailure(err)
+
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.probing = false
+	now := b.now()
+	var tr *transition
+
+	if gen != 0 && gen == b.probeGen {
+		b.probing = false
+	}
 
 	switch b.state {
 	case StateClosed:
 		if b.window != nil {
-			b.window.add(b.now(), !failed)
-			// Clearing on open makes recovery start from fresh traffic:
-			// stale failures from before the open must not re-trip the
-			// breaker the moment it closes.
+			b.window.add(now, !failed)
 			if over, _ := b.window.tripped(b.cfg.Ratio, b.cfg.MinSamples); over {
-				b.openedAt = b.now()
+				b.openedAt = now
 				b.window.clear()
-				b.transition(StateOpen)
+				tr = b.setStateLocked(StateOpen)
 			}
-			return
-		}
-		if !failed {
+		} else if !failed {
 			b.failures = 0
-			return
-		}
-		b.failures++
-		if b.failures >= b.cfg.Failures {
-			b.openedAt = b.now()
-			b.transition(StateOpen)
+		} else {
+			b.failures++
+			if b.failures >= b.cfg.Failures {
+				b.openedAt = now
+				tr = b.setStateLocked(StateOpen)
+			}
 		}
 	case StateHalfOpen:
-		if failed {
-			b.failures = 0
-			b.openedAt = b.now()
-			b.transition(StateOpen)
-			return
-		}
-		b.successes++
-		if b.successes >= b.cfg.Successes {
-			b.failures, b.successes = 0, 0
-			if b.window != nil {
-				b.window.clear()
+		// Ignore stale non-probe calls completed from earlier closed/open generations.
+		if gen != 0 && gen == b.probeGen {
+			if failed {
+				b.failures = 0
+				b.openedAt = now
+				tr = b.setStateLocked(StateOpen)
+			} else {
+				b.successes++
+				if b.successes >= b.cfg.Successes {
+					b.failures, b.successes = 0, 0
+					if b.window != nil {
+						b.window.clear()
+					}
+					tr = b.setStateLocked(StateClosed)
+				}
 			}
-			b.transition(StateClosed)
 		}
 	case StateOpen:
-		// A probe that was in flight when the breaker opened; its result is
-		// stale, so it changes nothing.
+	}
+	b.mu.Unlock()
+
+	if tr != nil && b.cfg.OnStateChange != nil {
+		b.cfg.OnStateChange(tr.from, tr.to)
 	}
 }
 
-// transition moves to next and notifies. Callers hold the lock.
-func (b *Breaker) transition(next State) {
+func (b *Breaker) setStateLocked(next State) *transition {
 	if b.state == next {
-		return
+		return nil
 	}
 	from := b.state
 	b.state = next
+	b.atomicStat.Store(int32(next))
 	if next == StateHalfOpen {
 		b.successes = 0
 	}
-	if b.cfg.OnStateChange != nil {
-		b.cfg.OnStateChange(from, next)
-	}
+	return &transition{from: from, to: next}
 }

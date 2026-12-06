@@ -67,7 +67,7 @@ func (s *cacheService) Setup(_ context.Context, env *verticle.Env) error {
 	if err := env.DecodeService(&s.cfg); err != nil {
 		return err
 	}
-	if rc, ok := env.Redis(); ok {
+	if rc, ok := redis.From(env); ok {
 		s.redis = rc
 	}
 	s.users = newUserStore()
@@ -183,7 +183,7 @@ func main() {
 	conf := flag.String("conf", "examples/cache/config.yaml", "config file")
 	flag.Parse()
 
-	if err := verticle.Run(context.Background(), &cacheService{}, verticle.WithConf(*conf)); err != nil {
+	if err := verticle.Run(context.Background(), &cacheService{}, verticle.WithConf(*conf), verticle.With(redis.Module())); err != nil {
 		fmt.Fprintln(os.Stderr, "fatal:", err)
 		os.Exit(1)
 	}

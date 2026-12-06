@@ -20,7 +20,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"net/http"
@@ -52,10 +51,11 @@ type authDemo struct {
 func (s *authDemo) Name() string { return "authdemo" }
 
 func (s *authDemo) Setup(_ context.Context, env *verticle.Env) error {
-	if env.Auth == nil {
-		return errors.New("authdemo: the `auth` section must be configured")
+	v, err := auth.Require(env)
+	if err != nil {
+		return err
 	}
-	s.verifier = env.Auth
+	s.verifier = v
 	return nil
 }
 
@@ -122,7 +122,7 @@ func main() {
 	conf := flag.String("conf", "examples/auth/config.yaml", "config file")
 	flag.Parse()
 
-	if err := verticle.Run(context.Background(), &authDemo{}, verticle.WithConf(*conf)); err != nil {
+	if err := verticle.Run(context.Background(), &authDemo{}, verticle.WithConf(*conf), verticle.With(auth.Module())); err != nil {
 		fmt.Fprintln(os.Stderr, "fatal:", err)
 		os.Exit(1)
 	}

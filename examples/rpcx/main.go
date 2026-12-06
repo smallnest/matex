@@ -28,6 +28,7 @@ import (
 	"github.com/smallnest/matex/pkg/core/errs"
 	"github.com/smallnest/matex/pkg/core/httpx"
 	"github.com/smallnest/matex/pkg/core/obs"
+	"github.com/smallnest/matex/pkg/core/rpcx"
 	"github.com/smallnest/matex/pkg/core/verticle"
 )
 
@@ -78,7 +79,7 @@ func (s *rpcxService) Setup(ctx context.Context, env *verticle.Env) error {
 	s.greeter = &Greeter{prefix: s.cfg.Prefix}
 
 	if s.cfg.Target != "" {
-		c, err := env.RPCXClient("Greeter", s.cfg.Target)
+		c, err := rpcx.PeerClientEnv(env, "Greeter", s.cfg.Target)
 		if err != nil {
 			return err
 		}
@@ -125,7 +126,7 @@ func main() {
 	conf := flag.String("conf", "examples/rpcx/config.yaml", "config file")
 	flag.Parse()
 
-	if err := verticle.Run(context.Background(), &rpcxService{}, verticle.WithConf(*conf)); err != nil {
+	if err := verticle.Run(context.Background(), &rpcxService{}, verticle.WithConf(*conf), verticle.With(rpcx.Module())); err != nil {
 		fmt.Fprintln(os.Stderr, "fatal:", err)
 		os.Exit(1)
 	}

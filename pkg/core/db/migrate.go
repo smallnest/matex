@@ -10,126 +10,176 @@ import (
 	"time"
 )
 
-// ApplyMigrations applies every unapplied *.sql file in dir, in filename
-// order, tracking state in a schema_migrations table. Statements are split
-// on ";" — avoid multi-statement constructs (e.g. CREATE FUNCTION bodies)
-// in a single file.
-//
-// Migration SQL should stay portable if you target more than one driver:
-// prefer VARCHAR(n) over TEXT for keys (MySQL), and set timestamps from Go
-// (or a driver-neutral type) rather than now()/CURRENT_TIMESTAMP.
+const migrationLockKey = 0x6d61746578 // "matex"
+
+// IndexDDL describes a secondary index created by EnsureSchema.
+type IndexDDL struct {
+	Name  string
+	Table string
+	DDL   string
+}
+
+// EnsureSchema executes CREATE TABLE IF NOT EXISTS statements and ensures all
+// listed indexes exist across SQLite, PostgreSQL, and MySQL.
+func EnsureSchema(ctx context.Context, d *DB, tables []string, indexes []IndexDDL) error {
+	for _, ddl := range tables {
+		if _, err := d.Exec(ctx, ddl); err != nil {
+			return fmt.Errorf("db: ensure table: %w", err)
+		}
+	}
+	for _, idx := range indexes {
+		if d.Driver() == MySQL {
+			cnt, err := d.QueryScalar[int64](ctx,
+				`SELECT COUNT(*) FROM information_schema.statistics
+				  WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?`,
+				idx.Table, idx.Name,
+			)
+			if err != nil {
+				return fmt.Errorf("db: check index %s: %w", idx.Name, err)
+			}
+			if cnt > 0 {
+				continue
+			}
+		}
+		if _, err := d.Exec(ctx, idx.DDL); err != nil {
+			if code := mysqlDuplicateIndex(err); code {
+				continue
+			}
+			return fmt.Errorf("db: ensure index %s: %w", idx.Name, err)
+		}
+	}
+	return nil
+}
+
+func mysqlDuplicateIndex(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "1061")
+}
+
+// ApplyMigrations runs pending *.sql files in dir in lexical filename order,
+// recording applied versions in schema_migrations.
 func (d *DB) ApplyMigrations(ctx context.Context, dir string) error {
 	const create = `CREATE TABLE IF NOT EXISTS schema_migrations (
-		version    VARCHAR(255) NOT NULL PRIMARY KEY,
+		version    VARCHAR(255) PRIMARY KEY,
 		applied_at VARCHAR(64)  NOT NULL
 	)`
 	if _, err := d.Exec(ctx, create); err != nil {
-		return fmt.Errorf("migrate: ensure table: %w", err)
+		return fmt.Errorf("create schema_migrations: %w", err)
 	}
-	if release, ok, err := d.lockMigrations(ctx); err != nil {
+
+	release, locked, err := d.lockMigrations(ctx)
+	if err != nil {
 		return err
-	} else if ok {
+	}
+	if locked {
 		defer release()
 	}
+
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return fmt.Errorf("migrate: read dir %s: %w", dir, err)
+		return fmt.Errorf("read migrations dir %s: %w", dir, err)
 	}
-	files := make([]string, 0, len(entries))
+	var names []string
 	for _, e := range entries {
 		if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
-			files = append(files, e.Name())
+			names = append(names, e.Name())
 		}
 	}
-	slices.Sort(files)
+	slices.Sort(names)
 
-	for _, name := range files {
-		applied, err := d.QueryScalar[int64](ctx,
+	for _, name := range names {
+		n, err := d.QueryScalar[int64](ctx,
 			`SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, name)
 		if err != nil {
-			return fmt.Errorf("migrate: check %s: %w", name, err)
+			return fmt.Errorf("check migration %s: %w", name, err)
 		}
-		if applied > 0 {
+		if n > 0 {
 			continue
 		}
-		body, err := os.ReadFile(filepath.Join(dir, name))
+		b, err := os.ReadFile(filepath.Join(dir, name))
 		if err != nil {
-			return fmt.Errorf("migrate: read %s: %w", name, err)
+			return fmt.Errorf("read migration %s: %w", name, err)
 		}
-		if err := d.applyFile(ctx, name, string(body)); err != nil {
+		if err := d.applyFile(ctx, name, string(b)); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// lockMigrations serializes migration runs across replicas that boot at
-// the same moment: without it both read "not applied" and both execute the
-// DDL, and the loser fails to start. Postgres uses an advisory lock on the
-// pool connection; pgx's stdlib is per-query, but migrations run on a
-// single *sql.Conn, so the session that took the lock is the one released.
-// MySQL and SQLite get no lock (SQLite is a test driver; MySQL needs a
-// different mechanism) — the tracked-state check and DDL that tolerates
-// IF NOT EXISTS still make the common case safe.
 func (d *DB) lockMigrations(ctx context.Context) (release func(), ok bool, err error) {
 	if d.driver != Postgres {
 		return nil, false, nil
 	}
-	conn, err := d.sql.Conn(ctx)
+	c, err := d.sql.Conn(ctx)
 	if err != nil {
-		return nil, false, fmt.Errorf("migrate: lock connection: %w", err)
+		return nil, false, fmt.Errorf("migration lock conn: %w", err)
 	}
-	if _, err := conn.ExecContext(ctx, `SELECT pg_advisory_lock(?)`, migrationLockKey); err != nil {
-		_ = conn.Close()
-		return nil, false, fmt.Errorf("migrate: advisory lock: %w", err)
+	lockSQL := rebind(d.driver, `SELECT pg_advisory_lock(?)`)
+	unlockSQL := rebind(d.driver, `SELECT pg_advisory_unlock(?)`)
+	if _, err := c.ExecContext(ctx, lockSQL, migrationLockKey); err != nil {
+		_ = c.Close()
+		return nil, false, fmt.Errorf("acquire migration lock: %w", err)
 	}
 	return func() {
-		// Unlock explicitly so a pooled connection is never reused holding
-		// the lock; closing would also drop the session, but costs the conn.
-		uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_, _ = conn.ExecContext(uctx, `SELECT pg_advisory_unlock(?)`, migrationLockKey)
-		_ = conn.Close()
+		_, _ = c.ExecContext(unlockCtx, unlockSQL, migrationLockKey)
+		_ = c.Close()
 	}, true, nil
 }
-
-// migrationLockKey is an arbitrary stable key for pg_advisory_lock.
-const migrationLockKey = 0x6d61746578 // "matex"
 
 func (d *DB) applyFile(ctx context.Context, name, body string) error {
 	return d.WithTx(ctx, func(ctx context.Context, tx *Tx) error {
 		for _, stmt := range splitSQL(body) {
 			if _, err := tx.Exec(ctx, stmt); err != nil {
-				return fmt.Errorf("migrate: %s: apply statement: %w", name, err)
+				return fmt.Errorf("apply %s: %w", name, err)
 			}
 		}
-		if _, err := tx.Exec(ctx,
+		_, err := tx.Exec(ctx,
 			`INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)`,
-			name, time.Now().UTC().Format(time.RFC3339),
-		); err != nil {
-			return fmt.Errorf("migrate: %s: record: %w", name, err)
+			name, time.Now().UTC().Format(time.RFC3339))
+		if err != nil {
+			return fmt.Errorf("record %s: %w", name, err)
 		}
 		return nil
 	})
 }
 
-// splitSQL splits a migration body into statements, dropping whitespace-only
-// and comment-only fragments.
 func splitSQL(body string) []string {
-	var stmts []string
-	for stmt := range strings.SplitSeq(body, ";") {
-		var lines []string
-		for line := range strings.SplitSeq(stmt, "\n") {
-			t := strings.TrimSpace(line)
-			if t == "" || strings.HasPrefix(t, "--") {
-				continue
+	var out []string
+	start := 0
+	for i := 0; i < len(body); {
+		switch ch := body[i]; {
+		case ch == '\'':
+			i = skipQuoted(body, i+1, '\'')
+		case ch == '"':
+			i = skipQuoted(body, i+1, '"')
+		case ch == '$':
+			if end, ok := skipDollarQuoted(body, i); ok {
+				i = end
+			} else {
+				i++
 			}
-			lines = append(lines, line)
+		case ch == '-' && i+1 < len(body) && body[i+1] == '-':
+			if nl := strings.IndexByte(body[i+2:], '\n'); nl >= 0 {
+				i = i + 2 + nl + 1
+			} else {
+				i = len(body)
+			}
+		case ch == '/' && i+1 < len(body) && body[i+1] == '*':
+			i = skipBlockComment(body, i+2)
+		case ch == ';':
+			if s := strings.TrimSpace(body[start:i]); s != "" {
+				out = append(out, s)
+			}
+			i++
+			start = i
+		default:
+			i++
 		}
-		if len(lines) == 0 {
-			continue
-		}
-		stmts = append(stmts, strings.TrimSpace(strings.Join(lines, "\n")))
 	}
-	return stmts
+	if s := strings.TrimSpace(body[start:]); s != "" {
+		out = append(out, s)
+	}
+	return out
 }

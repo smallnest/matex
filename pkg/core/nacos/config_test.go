@@ -101,8 +101,8 @@ func TestAccessKeyStaysSeparateFromLogin(t *testing.T) {
 // The framework body feeds RemoteYAML with the service name, so the
 // service's own top-level key never reaches the framework decode.
 func TestFrameworkDropsServiceSection(t *testing.T) {
-	c := &Client{}
-	fw, _, err := c.Framework([]byte("http:\n  addr: \":1\"\ndemo:\n  greeting: hi\n"), "demo")
+	c := &Client{cfg: Config{Type: "yaml"}}
+	fw, _, err := c.parseFramework([]byte("http:\n  addr: \":1\"\ndemo:\n  greeting: hi\n"), "demo")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,10 +117,20 @@ func TestFrameworkDropsServiceSection(t *testing.T) {
 // An absent service DataID (empty content) decodes to nil, which verticle
 // reads as "the section stays in the file".
 func TestEmptySectionMeansNotConfigured(t *testing.T) {
-	c := &Client{}
-	svc, err := c.Section(nil, "demo")
+	c := &Client{cfg: Config{Type: "yaml"}}
+	svc, err := c.parseSection(nil, "demo")
 	if err != nil || svc != nil {
-		t.Fatalf("Section(nil) = %v, %v; want nil, nil", svc, err)
+		t.Fatalf("parseSection(nil) = %v, %v; want nil, nil", svc, err)
+	}
+}
+
+func TestParseServersSupportsIPv6(t *testing.T) {
+	servers, err := parseServers("https://[::1]:8848,[2001:db8::1]:8848")
+	if err != nil {
+		t.Fatalf("parseServers IPv6: %v", err)
+	}
+	if len(servers) != 2 || servers[0].IpAddr != "::1" || servers[0].Port != 8848 || servers[0].Scheme != "https" {
+		t.Fatalf("servers = %+v", servers)
 	}
 }
 

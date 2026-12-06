@@ -10,6 +10,7 @@ import (
 
 	"github.com/smallnest/matex/pkg/core/jsonx"
 	"github.com/smallnest/matex/pkg/core/kafka"
+	"github.com/smallnest/matex/pkg/core/obs"
 )
 
 // kfake is an in-process broker, so the consumer loop and the producer
@@ -321,5 +322,63 @@ func TestRunConsumerDLQWithoutTopicBehavesLikeRunConsumer(t *testing.T) {
 	case <-second:
 	case <-ctx.Done():
 		t.Fatal("a handler error stopped the consumer")
+	}
+}
+
+func TestRunConsumerDLQRequiresProducer(t *testing.T) {
+	cfg := kafka.Config{Brokers: []string{"127.0.0.1:1"}, DLQTopic: "dlq"}
+	err := kafka.RunConsumerDLQ(t.Context(), cfg, "g", []string{"t"}, func(context.Context, *kafka.Message) error {
+		return nil
+	}, nil)
+	if err == nil {
+		t.Fatal("expected error when dlq_topic is set with nil producer")
+	}
+}
+
+func TestKafkaTracePropagation(t *testing.T) {
+	shutdown, err := obs.InitTracing(t.Context(), "kafka-test", obs.TraceConfig{Enabled: true, SampleRatio: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = shutdown(context.Background()) })
+
+	const topic = "t.trace"
+	cl := newCluster(t, topic)
+	cfg := kafka.Config{Brokers: cl.ListenAddrs()}
+
+	p, err := kafka.NewProducer(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+
+	gotTrace := make(chan string, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	go func() {
+		_ = kafka.RunConsumer(ctx, cfg, "g-trace", []string{topic}, func(msgCtx context.Context, _ *kafka.Message) error {
+			select {
+			case gotTrace <- obs.SpanTraceID(msgCtx):
+			default:
+			}
+			return nil
+		})
+	}()
+
+	pubCtx, span := obs.StartSpan(ctx, "produce")
+	wantTrace := obs.SpanTraceID(pubCtx)
+	err = p.SendSync(pubCtx, topic, []byte("k"), []byte("v"))
+	span.End()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case got := <-gotTrace:
+		if got == "" || got != wantTrace {
+			t.Fatalf("consumer trace_id = %q, want %q", got, wantTrace)
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for traced message")
 	}
 }

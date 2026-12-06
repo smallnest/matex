@@ -1,10 +1,11 @@
-// Package app runs a service: an HTTP server, any number of background
-// blocks and a stack of cleanup functions, under signal-driven
-// graceful shutdown.
+// Package app runs servers, background blocks, and ordered graceful shutdown.
 //
-// Shutdown order: http drain (10s) → wait for blocks (10s) → drain hooks
-// (10s each) → closers in reverse registration order. A block returning a non-cancel error
-// aborts the whole app (fail-fast: let the orchestrator restart us).
+// Shutdown contract:
+//  1. Cancel the lifecycle context so servers and blocks stop cleanly;
+//  2. Shut down all registered servers concurrently (10s shared budget);
+//  3. Run registered drain hooks in order (errors logged, non-fatal);
+//  4. Wait for background blocks to exit (up to remaining/10s budget);
+//  5. Run closers (DB/Redis/etc.) in reverse registration order.
 package app
 
 import (
@@ -13,7 +14,6 @@ import (
 	"fmt"
 	"net/http"
 	"os/signal"
-	"slices"
 	"sync"
 	"syscall"
 	"time"
@@ -22,13 +22,13 @@ import (
 	"github.com/smallnest/matex/pkg/core/obs"
 )
 
+const shutdownTimeout = 10 * time.Second
+
 type block struct {
 	name string
-	fn   func(ctx context.Context) error
+	fn   func(context.Context) error
 }
 
-// server is a runnable listener (http, grpc, ...) with a graceful stop.
-// serve returns nil on an orderly shutdown; any other error is fatal.
 type server struct {
 	name     string
 	addr     string
@@ -36,7 +36,7 @@ type server struct {
 	shutdown func(context.Context) error
 }
 
-// App is the lifecycle container.
+// App coordinates HTTP/RPC servers, worker blocks, drain hooks, and closers.
 type App struct {
 	name    string
 	servers []server
@@ -45,107 +45,116 @@ type App struct {
 	closers []func()
 }
 
-// New creates an App.
+// New constructs an App with the given service name for lifecycle logs.
 func New(name string) *App { return &App{name: name} }
 
-// Serve registers a runnable server (http, grpc, ...). serve must
-// return nil on a graceful stop; shutdown drains it within ctx.
+// Serve registers a server with paired start and graceful-shutdown functions.
 func (a *App) Serve(name, addr string, serve func() error, shutdown func(context.Context) error) {
 	a.servers = append(a.servers, server{name: name, addr: addr, serve: serve, shutdown: shutdown})
 }
 
-// ServeHTTP registers the web server to run.
+// ServeHTTP registers an *httpx.Server on the App lifecycle.
 func (a *App) ServeHTTP(s *httpx.Server) {
 	a.Serve("http", s.Addr(), func() error {
-		if err := s.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			return err
+		err := s.ListenAndServe()
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
 		}
-		return nil
+		return err
 	}, s.Shutdown)
 }
 
-// Block registers a background task (consumers, pollers...). It runs
-// with the app context; returning a non-cancel error stops the app.
+// Block registers a long-running background task (worker, consumer, cron).
 func (a *App) Block(name string, fn func(ctx context.Context) error) {
 	a.blocks = append(a.blocks, block{name: name, fn: fn})
 }
 
-// AddDrain registers a step that runs after the servers have stopped and
-// the blocks have returned, and before any closer: work started from a
-// request that outlives it — pkg/core/task background tasks, a buffer to
-// flush — gets its chance to finish while the infrastructure it needs is
-// still open. Each drain gets 10 seconds; an error is logged, not fatal.
+// AddDrain registers a hook executed after servers stop accepting traffic and before blocks exit.
 func (a *App) AddDrain(f func(context.Context) error) { a.drains = append(a.drains, f) }
 
-// AddCloser registers cleanup, executed in reverse order at shutdown.
+// AddCloser registers a cleanup function executed last in reverse registration order.
 func (a *App) AddCloser(f func()) { a.closers = append(a.closers, f) }
 
-// Run blocks until SIGINT/SIGTERM or a fatal error.
+// Run starts all servers and blocks and waits for cancellation, OS signal, or fatal error.
 func (a *App) Run(ctx context.Context) error {
-	ctx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
+	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	errCh := make(chan error, len(a.blocks)+len(a.servers))
-	fail := func(err error) {
-		select {
-		case errCh <- err:
-		default:
-		}
-	}
+	runCtx, cancel := context.WithCancel(sigCtx)
+	defer cancel()
 
+	errCh := make(chan error, len(a.servers)+len(a.blocks))
 	var wg sync.WaitGroup
-	for _, b := range a.blocks {
+
+	for _, srv := range a.servers {
+		obs.Info(runCtx, "server starting", "service", a.name, "server", srv.name, "addr", srv.addr)
 		wg.Go(func() {
-			if err := b.fn(ctx); err != nil && !errors.Is(err, context.Canceled) {
-				fail(fmt.Errorf("block %q: %w", b.name, err))
+			if err := srv.serve(); err != nil {
+				errCh <- fmt.Errorf("server %s: %w", srv.name, err)
 			}
 		})
 	}
-	for _, srv := range a.servers {
-		go func(srv server) {
-			obs.Info(ctx, "server listening", "name", srv.name, "addr", srv.addr)
-			if err := srv.serve(); err != nil {
-				fail(fmt.Errorf("%s: %w", srv.name, err))
+
+	for _, b := range a.blocks {
+		wg.Go(func() {
+			if err := b.fn(runCtx); err != nil && !errors.Is(err, context.Canceled) {
+				errCh <- fmt.Errorf("block %s: %w", b.name, err)
 			}
-		}(srv)
+		})
 	}
 
 	var runErr error
 	select {
+	case <-sigCtx.Done():
+		obs.Info(ctx, "shutdown signal received", "service", a.name)
 	case err := <-errCh:
 		runErr = err
-		stop()
-	case <-ctx.Done():
+		obs.Error(ctx, "fatal component error", "service", a.name, "err", err)
 	}
-	a.shutdown(ctx, &wg)
+
+	// Cancel runCtx immediately so sibling blocks stop without waiting for timeout.
+	cancel()
+	stop()
+	a.shutdown(&wg)
 	return runErr
 }
 
-func (a *App) shutdown(ctx context.Context, wg *sync.WaitGroup) {
-	logCtx := context.WithoutCancel(ctx)
+func (a *App) shutdown(wg *sync.WaitGroup) {
+	shutCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+
+	var srvWG sync.WaitGroup
 	for _, srv := range a.servers {
-		sctx, cancel := context.WithTimeout(logCtx, 10*time.Second)
-		if err := srv.shutdown(sctx); err != nil {
-			obs.Error(logCtx, "server shutdown", "name", srv.name, "err", err)
+		if srv.shutdown == nil {
+			continue
 		}
-		cancel()
+		srvWG.Go(func() {
+			if err := srv.shutdown(shutCtx); err != nil {
+				obs.Error(shutCtx, "server shutdown failed", "service", a.name, "server", srv.name, "err", err)
+			}
+		})
 	}
+	srvWG.Wait()
+
+	for _, d := range a.drains {
+		if err := d(shutCtx); err != nil {
+			obs.Error(shutCtx, "drain hook failed", "service", a.name, "err", err)
+		}
+	}
+
 	done := make(chan struct{})
-	go func() { wg.Wait(); close(done) }()
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
 	select {
 	case <-done:
-	case <-time.After(10 * time.Second):
-		obs.Error(logCtx, "shutdown timeout waiting for blocks", "name", a.name)
+	case <-shutCtx.Done():
+		obs.Warn(shutCtx, "shutdown timed out waiting for background blocks", "service", a.name)
 	}
-	for _, drain := range a.drains {
-		dctx, cancel := context.WithTimeout(logCtx, 10*time.Second)
-		if err := drain(dctx); err != nil {
-			obs.Error(logCtx, "drain", "name", a.name, "err", err)
-		}
-		cancel()
+
+	for i := len(a.closers) - 1; i >= 0; i-- {
+		a.closers[i]()
 	}
-	for _, closer := range slices.Backward(a.closers) {
-		closer()
-	}
-	obs.Info(logCtx, "shutdown complete", "name", a.name)
 }

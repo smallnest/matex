@@ -115,25 +115,35 @@ func TestLockReentrant(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Same client, same key: nests, and a second holder must not be able
-	// to slip in between the two levels.
-	b, err := rc.Lock(ctx, "job") // same client → same Locker, nests
-	if err != nil {
-		t.Fatalf("reentrant acquire: %v", err)
+	if err := a.Reenter(ctx); err != nil {
+		t.Fatalf("Reenter: %v", err)
 	}
-	// One release drops one level; the key survives until the last one.
 	if err := a.Release(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if n := rc.Cmdable().Exists(ctx, "lock:job").Val(); n != 1 {
+	if n := rc.Cmdable().Exists(ctx, "lock:{job}").Val(); n != 1 {
 		t.Fatal("first release deleted a nested lock")
 	}
-	if err := b.Release(ctx); err != nil {
+	if err := a.Release(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if n := rc.Cmdable().Exists(ctx, "lock:job").Val(); n != 0 {
+	if n := rc.Cmdable().Exists(ctx, "lock:{job}").Val(); n != 0 {
 		t.Fatal("last release left the key behind")
 	}
+}
+
+func TestSameClientConcurrentLockIsMutuallyExclusive(t *testing.T) {
+	rc := redistest.Start(t)
+	ctx := t.Context()
+
+	a, err := rc.Lock(ctx, "shared-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rc.Lock(ctx, "shared-key", redis.WithWaitTimeout(60*time.Millisecond)); !errors.Is(err, redis.ErrLockBusy) {
+		t.Fatalf("second Lock on same client got %v, want ErrLockBusy", err)
+	}
+	_ = a.Release(ctx)
 }
 
 func TestLockRenewKeepsTTL(t *testing.T) {
@@ -151,7 +161,7 @@ func TestLockRenewKeepsTTL(t *testing.T) {
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if n := rc.Cmdable().Exists(ctx, "lock:job").Val(); n != 1 {
+		if n := rc.Cmdable().Exists(ctx, "lock:{job}").Val(); n != 1 {
 			t.Fatal("lock key vanished while the watchdog was renewing")
 		}
 		time.Sleep(50 * time.Millisecond)
@@ -171,7 +181,7 @@ func TestLockRenewReportsLoss(t *testing.T) {
 	}
 	// Losing the key under the holder makes a manual Renew report the loss
 	// and close Lost(), the same signal the watchdog gives.
-	if err := rc.Del(ctx, "lock:job"); err != nil {
+	if err := rc.Del(ctx, "lock:{job}"); err != nil {
 		t.Fatal(err)
 	}
 	if err := l.Renew(ctx); !errors.Is(err, redis.ErrLockLost) {
@@ -194,7 +204,7 @@ func TestLockLostOnExpiry(t *testing.T) {
 	}
 	// Simulate the worst case directly: the key disappears under the
 	// holder (failover took longer than the TTL, someone DELeted it).
-	if err := rc.Del(ctx, "lock:job"); err != nil {
+	if err := rc.Del(ctx, "lock:{job}"); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -239,9 +249,9 @@ func TestLockFairness(t *testing.T) {
 	// B joins the queue first, then C, so B's ticket is ahead of C's. The
 	// queue head must take a freed lock first, or a tail could cut in.
 	wait("B", others[0])
-	waitQueueLen(t, rc, "lock:job:queue", 1)
+	waitQueueLen(t, rc, "lock:{job}:queue", 1)
 	wait("C", others[1])
-	waitQueueLen(t, rc, "lock:job:queue", 2)
+	waitQueueLen(t, rc, "lock:{job}:queue", 2)
 
 	if err := a.Release(ctx); err != nil {
 		t.Fatal(err)

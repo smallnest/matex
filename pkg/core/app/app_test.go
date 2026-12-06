@@ -211,6 +211,32 @@ func TestDrainOrderAndErrors(t *testing.T) {
 	}
 }
 
+func TestFatalBlockCancelsSiblingBlocksImmediately(t *testing.T) {
+	a := New("cancel-siblings")
+	siblingCanceled := make(chan struct{})
+	a.Block("sibling", func(ctx context.Context) error {
+		<-ctx.Done()
+		close(siblingCanceled)
+		return ctx.Err()
+	})
+	a.Block("boom", func(context.Context) error { return errors.New("boom") })
+
+	start := time.Now()
+	err := a.Run(context.Background())
+	elapsed := time.Since(start)
+	if err == nil || !contains(err.Error(), "boom") {
+		t.Fatalf("Run = %v, want boom", err)
+	}
+	select {
+	case <-siblingCanceled:
+	default:
+		t.Fatal("sibling block context was not canceled on fatal error")
+	}
+	if elapsed > 2*time.Second {
+		t.Fatalf("shutdown took %v, expected prompt cancellation", elapsed)
+	}
+}
+
 func contains(s, sub string) bool {
 	for i := 0; i+len(sub) <= len(s); i++ {
 		if s[i:i+len(sub)] == sub {

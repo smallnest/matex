@@ -56,7 +56,7 @@ func (s *workflowService) Setup(ctx context.Context, env *verticle.Env) error {
 	if err := env.DecodeService(&s.cfg); err != nil {
 		return err
 	}
-	d, err := env.RequireDB()
+	d, err := db.Require(env)
 	if err != nil {
 		return err
 	}
@@ -277,7 +277,7 @@ func main() {
 	conf := flag.String("conf", "examples/workflow/config.yaml", "config file")
 	flag.Parse()
 
-	if err := verticle.Run(context.Background(), &workflowService{}, verticle.WithConf(*conf)); err != nil {
+	if err := verticle.Run(context.Background(), &workflowService{}, verticle.WithConf(*conf), verticle.With(db.Module())); err != nil {
 		fmt.Fprintln(os.Stderr, "fatal:", err)
 		os.Exit(1)
 	}

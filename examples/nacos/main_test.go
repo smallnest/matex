@@ -23,14 +23,11 @@ type fakeCenter struct {
 	push    chan gen
 }
 
-func (f *fakeCenter) Framework([]byte, string) (map[string]any, []string, error) {
-	return f.fw, nil, nil
+func (f *fakeCenter) Load(context.Context) (map[string]any, map[string]any, error) {
+	return f.fw, f.svc, nil
 }
 
-func (f *fakeCenter) Section([]byte, string) (map[string]any, error) { return f.svc, nil }
-
 func (f *fakeCenter) Watch(ctx context.Context, onChange func(fw, svc map[string]any)) error {
-	onChange(f.fw, f.svc)
 	for {
 		select {
 		case <-ctx.Done():

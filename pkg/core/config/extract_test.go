@@ -140,3 +140,14 @@ func TestMergeOverlaysNestedMaps(t *testing.T) {
 		t.Fatal("Merge modified the file map")
 	}
 }
+
+func TestExtractPreservesUTF8PropertiesAndLowercasesKeys(t *testing.T) {
+	body := "APP.Greeting=你好，世界！\nAPP.Title=测试文档\n"
+	got, err := Extract(body, "app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got["greeting"] != "你好，世界！" || got["title"] != "测试文档" {
+		t.Fatalf("got = %#v", got)
+	}
+}

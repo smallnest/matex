@@ -1,36 +1,12 @@
-// Package auth is the matex authentication layer: it verifies bearer
-// tokens and exposes the authenticated caller as a Principal on the
-// request context.
-//
-// Two verification modes, picked by which field is configured:
-//
-//	secret     HS256/HS384/HS512 with a shared secret (internal callers, tests)
-//	jwks_url   RS256/ES256/… with keys fetched from a JWKS endpoint (OIDC)
-//
-// The middleware speaks the httpx envelope — a request without a valid
-// token is rejected with errs.Unauthorized before any handler runs, and
-// route handlers read the caller from the context:
-//
-//	srv.Use(v.Middleware(), auth.RequireScope("orders:read"))
-//	srv.Handle("GET", "/api/v1/orders", listOrders)
-//
-//	func listOrders(ctx context.Context, r *http.Request) (any, error) {
-//		p, _ := auth.FromContext(ctx)
-//		return orders.List(ctx, p.Subject)
-//	}
-//
-// Handlers never parse the Authorization header themselves, and nothing
-// in this package touches the ResponseWriter — that is the whole point of
-// building on the envelope middleware slot.
-//
-// Authentication answers who is calling. Authorization answers what they
-// may do, through a Policy: see policy.go.
+// Package auth validates JWT bearer tokens (HMAC or JWKS) and enforces policies.
 package auth
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -40,9 +16,6 @@ import (
 	"github.com/smallnest/matex/pkg/core/httpx"
 )
 
-// Business codes for the auth failures. They follow the errs scheme
-// (<status>*100 + sub) and are stable across services so clients can
-// branch on them.
 const (
 	CodeUnauthorized = 40101 // 401: no token, malformed, expired, bad signature
 	CodeForbidden    = 40301 // 403: authenticated but not allowed
@@ -51,49 +24,40 @@ const (
 
 // Config configures a Verifier.
 type Config struct {
-	// Issuer, when set, must equal the token's `iss`.
-	Issuer string `json:"issuer" optional:""`
-	// Audience, when set, must be present in the token's `aud`.
-	Audience string `json:"audience" optional:""`
-	// Secret enables HMAC verification (HS256/384/512). Use it for
-	// internal callers and tests, not for public traffic.
-	Secret string `json:"secret" optional:""`
-	// JWKSURL enables asymmetric verification, fetching the key set from
-	// this endpoint (e.g. https://idp/.well-known/jwks.json).
-	JWKSURL string `json:"jwks_url" optional:""`
-
-	// Header and Scheme locate the token (default Authorization / Bearer).
-	Header string `json:"header" default:"Authorization"`
-	Scheme string `json:"scheme" default:"Bearer"`
-	// Leeway tolerates clock skew when checking exp/nbf.
-	Leeway time.Duration `json:"leeway" default:"30s"`
-	// JWKSTTL is how long a fetched JWKS document is reused.
-	JWKSTTL time.Duration `json:"jwks_ttl" default:"10m"`
-	// JWKSClient overrides the HTTP client used for JWKS fetches.
-	JWKSClient *http.Client `json:"-"`
+	Issuer     string        `json:"issuer" optional:""`
+	Audience   string        `json:"audience" optional:""`
+	Secret     string        `json:"secret" optional:""`
+	JWKSURL    string        `json:"jwks_url" optional:""`
+	Header     string        `json:"header" default:"Authorization"`
+	Scheme     string        `json:"scheme" default:"Bearer"`
+	Leeway     time.Duration `json:"leeway" default:"30s"`
+	JWKSTTL    time.Duration `json:"jwks_ttl" default:"10m"`
+	JWKSClient *http.Client  `json:"-"`
 }
 
-// Principal is the authenticated caller: the token's identity claims in a
-// form handlers can use without touching the JWT library.
+// Principal is the authenticated caller identity extracted from a validated JWT.
 type Principal struct {
 	Subject string
 	Issuer  string
 	Scopes  []string
 	Roles   []string
-	// Claims is the raw claim set, for anything the fields above miss.
-	Claims map[string]any
+	Claims  map[string]any
 }
 
-// HasScope reports whether the principal carries scope.
-func (p *Principal) HasScope(scope string) bool { return contains(p.Scopes, scope) }
+func (p *Principal) HasScope(scope string) bool {
+	return p != nil && slices.Contains(p.Scopes, scope)
+}
 
-// HasRole reports whether the principal carries role.
-func (p *Principal) HasRole(role string) bool { return contains(p.Roles, role) }
+func (p *Principal) HasRole(role string) bool {
+	return p != nil && slices.Contains(p.Roles, role)
+}
 
-// HasAnyRole reports whether the principal carries at least one of roles.
 func (p *Principal) HasAnyRole(roles ...string) bool {
+	if p == nil {
+		return false
+	}
 	for _, r := range roles {
-		if p.HasRole(r) {
+		if slices.Contains(p.Roles, r) {
 			return true
 		}
 	}
@@ -102,27 +66,33 @@ func (p *Principal) HasAnyRole(roles ...string) bool {
 
 type principalKey struct{}
 
-// WithPrincipal returns a context carrying p.
+// WithPrincipal stores p on ctx (used by auth middlewares and tests).
 func WithPrincipal(ctx context.Context, p *Principal) context.Context {
 	return context.WithValue(ctx, principalKey{}, p)
 }
 
-// FromContext returns the principal installed by the middleware.
+// FromContext retrieves the authenticated *Principal from ctx.
 func FromContext(ctx context.Context) (*Principal, bool) {
+	if ctx == nil {
+		return nil, false
+	}
 	p, ok := ctx.Value(principalKey{}).(*Principal)
-	return p, ok
+	return p, ok && p != nil
 }
 
-// Verifier validates bearer tokens.
+// Verifier validates JWT tokens and builds HTTP auth middlewares.
 type Verifier struct {
-	cfg  Config
-	jwks *keySet // non-nil only in JWKS mode
+	cfg          Config
+	secretBytes  []byte
+	schemePrefix string
+	parser       *jwt.Parser
+	jwks         *keySet
 }
 
-// New builds a Verifier. Exactly one of Secret and JWKSURL must be set.
+// New validates cfg and constructs a Verifier.
 func New(cfg Config) (*Verifier, error) {
 	if (cfg.Secret == "") == (cfg.JWKSURL == "") {
-		return nil, errors.New("auth: configure exactly one of secret or jwks_url")
+		return nil, errors.New("auth: configure exactly one of Secret or JWKSURL")
 	}
 	if cfg.Header == "" {
 		cfg.Header = "Authorization"
@@ -136,47 +106,65 @@ func New(cfg Config) (*Verifier, error) {
 	if cfg.JWKSTTL <= 0 {
 		cfg.JWKSTTL = 10 * time.Minute
 	}
-	v := &Verifier{cfg: cfg}
-	if cfg.JWKSURL != "" {
-		v.jwks = newKeySet(cfg.JWKSURL, cfg.JWKSTTL, cfg.JWKSClient)
+
+	v := &Verifier{
+		cfg:          cfg,
+		schemePrefix: cfg.Scheme + " ",
 	}
+	var allowed []string
+	if cfg.Secret != "" {
+		v.secretBytes = []byte(cfg.Secret)
+		allowed = []string{"HS256", "HS384", "HS512"}
+	} else {
+		v.jwks = newKeySet(cfg.JWKSURL, cfg.JWKSTTL, cfg.JWKSClient)
+		allowed = []string{"RS256", "RS384", "RS512", "ES256", "ES384", "ES512"}
+	}
+
+	opts := []jwt.ParserOption{
+		jwt.WithValidMethods(allowed),
+		jwt.WithExpirationRequired(),
+		jwt.WithLeeway(cfg.Leeway),
+	}
+	if cfg.Issuer != "" {
+		opts = append(opts, jwt.WithIssuer(cfg.Issuer))
+	}
+	if cfg.Audience != "" {
+		opts = append(opts, jwt.WithAudience(cfg.Audience))
+	}
+	v.parser = jwt.NewParser(opts...)
 	return v, nil
 }
 
-// Verify validates a raw token and returns the caller it identifies.
-// Errors are errs.Unauthorized so the HTTP layer maps them to 401.
+// Verify parses and validates raw JWT string against HMAC secret or JWKS.
 func (v *Verifier) Verify(ctx context.Context, raw string) (*Principal, error) {
 	if raw == "" {
 		return nil, errs.Unauthorized(CodeUnauthorized, "missing token")
 	}
 	claims := jwt.MapClaims{}
-	_, err := jwt.NewParser(v.parseOptions()...).ParseWithClaims(raw, claims, func(t *jwt.Token) (any, error) {
+	_, err := v.parser.ParseWithClaims(raw, claims, func(t *jwt.Token) (any, error) {
 		return v.key(ctx, t)
 	})
 	if err != nil {
-		// Reaching the key source is our problem, not the caller's: an
-		// unreachable JWKS endpoint must not masquerade as a bad token.
 		if errors.Is(err, errKeySource) {
-			return nil, errs.Wrap(errs.KindUnavailable, CodeUnavailable, err, "identity provider unavailable")
+			return nil, errs.Unavailable(CodeUnavailable, "identity provider unavailable")
 		}
-		return nil, errs.Wrap(errs.KindUnauthorized, CodeUnauthorized, err, "invalid token")
+		return nil, errs.Unauthorized(CodeUnauthorized, "invalid or expired token")
 	}
 	return principalFrom(claims), nil
 }
 
-// Middleware authenticates every request. Requests without a token, or
-// with an invalid one, are rejected before the handler runs.
+// Middleware rejects unauthenticated or invalid requests with 401 (or 503 if JWKS unreachable).
 func (v *Verifier) Middleware() httpx.Middleware {
 	return func(next httpx.HandlerFunc) httpx.HandlerFunc {
 		return func(ctx context.Context, r *http.Request) (any, error) {
-			raw, err := v.bearerToken(r)
+			tok, err := v.bearerToken(r)
 			if err != nil {
 				return nil, err
 			}
-			if raw == "" {
+			if tok == "" {
 				return nil, errs.Unauthorized(CodeUnauthorized, "missing token")
 			}
-			p, err := v.Verify(ctx, raw)
+			p, err := v.Verify(ctx, tok)
 			if err != nil {
 				return nil, err
 			}
@@ -185,18 +173,19 @@ func (v *Verifier) Middleware() httpx.Middleware {
 	}
 }
 
-// Optional authenticates when a token is present but lets anonymous
-// requests through — for public endpoints that personalise for signed-in
-// callers. A *malformed* token is still rejected: silently ignoring a bad
-// credential hides bugs.
+// Optional authenticates valid bearer tokens when present, lets anonymous callers
+// through when absent, and rejects malformed headers or invalid tokens with 401.
 func (v *Verifier) Optional() httpx.Middleware {
 	return func(next httpx.HandlerFunc) httpx.HandlerFunc {
 		return func(ctx context.Context, r *http.Request) (any, error) {
-			raw, err := v.bearerToken(r)
-			if err != nil || raw == "" {
+			tok, err := v.bearerToken(r)
+			if err != nil {
+				return nil, err
+			}
+			if tok == "" {
 				return next(ctx, r)
 			}
-			p, err := v.Verify(ctx, raw)
+			p, err := v.Verify(ctx, tok)
 			if err != nil {
 				return nil, err
 			}
@@ -205,92 +194,69 @@ func (v *Verifier) Optional() httpx.Middleware {
 	}
 }
 
-// Config returns the effective configuration (defaults applied).
+// Config returns a copy of the Verifier's resolved configuration.
 func (v *Verifier) Config() Config { return v.cfg }
 
-// bearerToken extracts the raw token. It returns ("", nil) when the header
-// is absent, so callers can tell "no credential" from "malformed".
 func (v *Verifier) bearerToken(r *http.Request) (string, error) {
-	raw := r.Header.Get(v.cfg.Header)
-	if raw == "" {
+	h := r.Header.Get(v.cfg.Header)
+	if h == "" {
 		return "", nil
 	}
-	prefix := v.cfg.Scheme + " "
-	if !strings.HasPrefix(raw, prefix) {
-		return "", errs.Unauthorized(CodeUnauthorized, "credential must use the %s scheme", v.cfg.Scheme)
+	if len(h) < len(v.schemePrefix) || !strings.EqualFold(h[:len(v.schemePrefix)], v.schemePrefix) {
+		return "", errs.Unauthorized(CodeUnauthorized, "expected %s token", v.cfg.Scheme)
 	}
-	token := strings.TrimSpace(strings.TrimPrefix(raw, prefix))
-	if token == "" {
-		return "", errs.Unauthorized(CodeUnauthorized, "missing token")
+	tok := strings.TrimSpace(h[len(v.schemePrefix):])
+	if tok == "" {
+		return "", errs.Unauthorized(CodeUnauthorized, "empty bearer token")
 	}
-	return token, nil
+	return tok, nil
 }
 
-// parseOptions pins the acceptable algorithms. The whitelist is what
-// prevents the classic algorithm-confusion attack (an HS256 token signed
-// with the public key, presented to a verifier configured for RS256).
-func (v *Verifier) parseOptions() []jwt.ParserOption {
-	opts := []jwt.ParserOption{
-		jwt.WithValidMethods(v.allowedMethods()),
-		jwt.WithLeeway(v.cfg.Leeway),
-		jwt.WithExpirationRequired(),
-	}
-	if v.cfg.Issuer != "" {
-		opts = append(opts, jwt.WithIssuer(v.cfg.Issuer))
-	}
-	if v.cfg.Audience != "" {
-		opts = append(opts, jwt.WithAudience(v.cfg.Audience))
-	}
-	return opts
-}
-
-func (v *Verifier) allowedMethods() []string {
-	if v.cfg.Secret != "" {
-		return []string{"HS256", "HS384", "HS512"}
-	}
-	return []string{"RS256", "RS384", "RS512", "ES256", "ES384", "ES512"}
-}
-
-// key resolves the verification key for a token: the shared secret in
-// HMAC mode, the JWKS key matching the token's kid otherwise.
 func (v *Verifier) key(ctx context.Context, t *jwt.Token) (any, error) {
-	if v.cfg.Secret != "" {
-		return []byte(v.cfg.Secret), nil
+	if v.jwks == nil {
+		return v.secretBytes, nil
 	}
+	alg, _ := t.Header["alg"].(string)
 	kid, _ := t.Header["kid"].(string)
-	return v.jwks.key(ctx, t.Method.Alg(), kid)
+	return v.jwks.key(ctx, alg, kid)
 }
 
-// IssueRequest describes a token to mint. Fields are optional except
-// Subject; empty slices and maps are simply omitted from the claims.
+// IssueRequest builds an internal/test HMAC-signed token.
 type IssueRequest struct {
 	Subject string
 	Scopes  []string
 	Roles   []string
-	// Extra merges additional claims. Reserved claims (sub, iat, exp, iss,
-	// aud) cannot be overridden from here.
-	Extra map[string]any
+	Extra   map[string]any
 }
 
-// Issue builds a signed token. It exists so services can mint tokens for
-// internal callers and tests without importing a JWT library themselves.
-// It only works in HMAC mode — with asymmetric keys the issuer holds the
-// private key, not the service verifying tokens.
+var reservedClaims = map[string]struct{}{
+	"sub": {}, "iss": {}, "aud": {}, "exp": {}, "iat": {}, "nbf": {},
+	"scope": {}, "scp": {}, "scopes": {}, "roles": {}, "role": {}, "groups": {},
+}
+
+// Issue mints an HS256 JWT (HMAC mode only).
 func (v *Verifier) Issue(req IssueRequest, ttl time.Duration) (string, error) {
-	if v.cfg.Secret == "" {
+	if len(v.secretBytes) == 0 {
 		return "", errors.New("auth: Issue requires HMAC mode (secret)")
 	}
 	if req.Subject == "" {
 		return "", errors.New("auth: Issue requires a subject")
 	}
 	if ttl <= 0 {
-		return "", errors.New("auth: Issue requires a positive ttl")
+		return "", fmt.Errorf("auth: Issue ttl must be positive, got %v", ttl)
 	}
 	now := time.Now()
 	claims := jwt.MapClaims{
 		"sub": req.Subject,
 		"iat": now.Unix(),
+		"nbf": now.Unix(),
 		"exp": now.Add(ttl).Unix(),
+	}
+	if v.cfg.Issuer != "" {
+		claims["iss"] = v.cfg.Issuer
+	}
+	if v.cfg.Audience != "" {
+		claims["aud"] = v.cfg.Audience
 	}
 	if len(req.Scopes) > 0 {
 		claims["scope"] = strings.Join(req.Scopes, " ")
@@ -299,90 +265,29 @@ func (v *Verifier) Issue(req IssueRequest, ttl time.Duration) (string, error) {
 		claims["roles"] = req.Roles
 	}
 	for k, val := range req.Extra {
-		switch k {
-		case "sub", "iat", "exp", "iss", "aud":
-			continue // reserved: never let Extra forge identity or lifetime
+		if _, reserved := reservedClaims[strings.ToLower(k)]; reserved {
+			continue
 		}
 		claims[k] = val
 	}
-	if v.cfg.Issuer != "" {
-		claims["iss"] = v.cfg.Issuer
-	}
-	if v.cfg.Audience != "" {
-		claims["aud"] = v.cfg.Audience
-	}
-	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte(v.cfg.Secret))
+	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(v.secretBytes)
 }
 
-// RequireScope rejects the request unless the principal carries every
-// listed scope. Use it after an authenticating middleware.
+// RequireScope denies requests lacking any of scopes (401 unauthenticated, 403 missing scope).
 func RequireScope(scopes ...string) httpx.Middleware {
-	return func(next httpx.HandlerFunc) httpx.HandlerFunc {
-		return func(ctx context.Context, r *http.Request) (any, error) {
-			p, err := mustPrincipal(ctx)
-			if err != nil {
-				return nil, err
-			}
-			for _, s := range scopes {
-				if !p.HasScope(s) {
-					return nil, errs.Forbidden(CodeForbidden, "missing required scope %q", s)
-				}
-			}
-			return next(ctx, r)
-		}
-	}
+	return Middleware(RequireScopePolicy(scopes...))
 }
 
-// RequireRole rejects the request unless the principal carries every
-// listed role.
+// RequireRole denies requests lacking any of roles.
 func RequireRole(roles ...string) httpx.Middleware {
-	return func(next httpx.HandlerFunc) httpx.HandlerFunc {
-		return func(ctx context.Context, r *http.Request) (any, error) {
-			p, err := mustPrincipal(ctx)
-			if err != nil {
-				return nil, err
-			}
-			for _, role := range roles {
-				if !p.HasRole(role) {
-					return nil, errs.Forbidden(CodeForbidden, "missing required role %q", role)
-				}
-			}
-			return next(ctx, r)
-		}
-	}
+	return Middleware(RequireRolePolicy(roles...))
 }
 
-// RequireAnyRole is RequireRole's permissive sibling: any one of the
-// listed roles is enough.
+// RequireAnyRole denies requests lacking all of roles.
 func RequireAnyRole(roles ...string) httpx.Middleware {
-	return func(next httpx.HandlerFunc) httpx.HandlerFunc {
-		return func(ctx context.Context, r *http.Request) (any, error) {
-			p, err := mustPrincipal(ctx)
-			if err != nil {
-				return nil, err
-			}
-			if !p.HasAnyRole(roles...) {
-				return nil, errs.Forbidden(CodeForbidden, "requires one of roles %v", roles)
-			}
-			return next(ctx, r)
-		}
-	}
+	return Middleware(RequireAnyRolePolicy(roles...))
 }
 
-// mustPrincipal fails closed: a guard middleware running without an
-// authenticating middleware ahead of it denies the request instead of
-// letting it through.
-func mustPrincipal(ctx context.Context) (*Principal, error) {
-	p, ok := FromContext(ctx)
-	if !ok {
-		return nil, errs.Unauthorized(CodeUnauthorized, "no authenticated principal")
-	}
-	return p, nil
-}
-
-// principalFrom reads the claims we care about. Scope and role claims come
-// in a few dialects, so both the space-separated string (OAuth2 `scope`)
-// and the array form (`scp`, `scopes`, `roles`) are accepted.
 func principalFrom(claims jwt.MapClaims) *Principal {
 	p := &Principal{Claims: claims}
 	p.Subject, _ = claims["sub"].(string)
@@ -392,8 +297,6 @@ func principalFrom(claims jwt.MapClaims) *Principal {
 	return p
 }
 
-// claimStrings returns the first key that yields a non-empty list, in the
-// order the keys were given.
 func claimStrings(claims jwt.MapClaims, keys ...string) []string {
 	for _, k := range keys {
 		switch v := claims[k].(type) {
@@ -406,9 +309,9 @@ func claimStrings(claims jwt.MapClaims, keys ...string) []string {
 				return v
 			}
 		case []any:
-			out := make([]string, 0, len(v))
-			for _, e := range v {
-				if s, ok := e.(string); ok {
+			var out []string
+			for _, item := range v {
+				if s, ok := item.(string); ok && s != "" {
 					out = append(out, s)
 				}
 			}
@@ -418,13 +321,4 @@ func claimStrings(claims jwt.MapClaims, keys ...string) []string {
 		}
 	}
 	return nil
-}
-
-func contains(list []string, want string) bool {
-	for _, v := range list {
-		if v == want {
-			return true
-		}
-	}
-	return false
 }

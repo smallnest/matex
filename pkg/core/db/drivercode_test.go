@@ -32,6 +32,7 @@ func TestDriverCode(t *testing.T) {
 		{"postgres unique", fakeSQLState("23505"), "23505"},
 		{"postgres other", fakeSQLState("42P01"), ""},
 		{"sqlite unique extended", fakeCode(2067), "2067"},
+		{"sqlite primary key", fakeCode(1555), "1555"},
 		{"sqlite other", fakeCode(19), ""},
 		{"mysql duplicate key", &mysql.MySQLError{Number: 1062}, "1062"},
 		{"mysql other", &mysql.MySQLError{Number: 9999}, ""},

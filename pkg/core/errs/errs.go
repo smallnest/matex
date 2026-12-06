@@ -12,6 +12,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 )
 
 // Kind classifies an error and determines its HTTP status.
@@ -95,27 +96,27 @@ func Wrap(kind Kind, code int, cause error, msg string) *Error {
 	return &Error{Kind: kind, Code: code, Msg: msg, Cause: cause}
 }
 
-// WithDetails attaches structured details to e and returns it. Details
-// are shown to the client, so they must not carry anything the message
-// would not.
+// WithDetails returns a shallow clone of e with details attached, leaving e
+// untouched so shared sentinel errors are never mutated. Details are shown to
+// the client, so they must not carry anything the message would not.
 func WithDetails(e *Error, details any) *Error {
 	if e == nil {
 		return nil
 	}
-	e.Details = details
-	return e
+	clone := *e
+	clone.Details = details
+	return &clone
 }
 
-// DetailsOf returns the details attached to err, if any.
-func DetailsOf(err error) (any, bool) {
-	if e, ok := errors.AsType[*Error](err); ok && e.Details != nil {
-		return e.Details, true
-	}
-	return nil, false
+// HTTPStatusCoder is implemented by non-*errs.Error types (such as downstream
+// HTTP client errors) that expose an HTTP status code for classification.
+type HTTPStatusCoder interface {
+	error
+	HTTPStatus() int
 }
 
-// Status extracts (httpStatus, code, msg) from err. Non-matex errors are
-// reported as internal errors without leaking details.
+// Status extracts (httpStatus, code, msg) from err. Non-matex errors do not
+// leak raw upstream error messages.
 func Status(err error) (httpStatus, code int, msg string) {
 	if e, ok := errors.AsType[*Error](err); ok {
 		c := e.Code
@@ -123,6 +124,17 @@ func Status(err error) (httpStatus, code int, msg string) {
 			c = e.Kind.HTTPStatus() * 100
 		}
 		return e.Kind.HTTPStatus(), c, e.Msg
+	}
+	if hs, ok := errors.AsType[HTTPStatusCoder](err); ok {
+		s := hs.HTTPStatus()
+		if s <= 0 {
+			s = 500
+		}
+		m := http.StatusText(s)
+		if m == "" {
+			m = "upstream error"
+		}
+		return s, s * 100, m
 	}
 	// A bare context error keeps its meaning instead of turning into a
 	// generic 500: callers that return ctx.Err() get a truthful status.
@@ -133,6 +145,43 @@ func Status(err error) (httpStatus, code int, msg string) {
 		return KindUnavailable.HTTPStatus(), KindUnavailable.HTTPStatus() * 100, "request canceled"
 	}
 	return 500, 50000, "internal error"
+}
+
+// IsServerError reports whether err represents a server-side (5xx) failure.
+func IsServerError(err error) bool {
+	if err == nil {
+		return false
+	}
+	status, _, _ := Status(err)
+	return status >= 500
+}
+
+// IsRetryable reports whether err is transient and safe to retry by default:
+// context cancellation/deadline errors, explicit IsRetryable() == false, and
+// 4xx client errors (other than 408 and 429) are not retried.
+func IsRetryable(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if rc, ok := errors.AsType[interface {
+		error
+		IsRetryable() bool
+	}](err); ok {
+		return rc.IsRetryable()
+	}
+	if e, ok := errors.AsType[*Error](err); ok {
+		switch e.Kind {
+		case KindInternal, KindUnavailable, KindTimeout, KindRateLimited:
+			return true
+		default:
+			return false
+		}
+	}
+	if hs, ok := errors.AsType[HTTPStatusCoder](err); ok {
+		s := hs.HTTPStatus()
+		return s == 0 || s == 408 || s == 429 || s >= 500
+	}
+	return true
 }
 
 // KindOf returns the Kind of err (KindInternal for non-matex errors,
@@ -195,4 +244,12 @@ func Timeout(code int, format string, a ...any) *Error {
 // Unprocessable is 422: the content was well-formed but failed validation.
 func Unprocessable(code int, format string, a ...any) *Error {
 	return Newf(KindUnprocessable, code, format, a...)
+}
+
+// DetailsOf returns the details attached to err, if any.
+func DetailsOf(err error) (any, bool) {
+	if e, ok := errors.AsType[*Error](err); ok && e.Details != nil {
+		return e.Details, true
+	}
+	return nil, false
 }

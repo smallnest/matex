@@ -38,6 +38,7 @@ import (
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
 
 	"github.com/smallnest/matex/pkg/core/errs"
+	"github.com/smallnest/matex/pkg/core/grpcx"
 	"github.com/smallnest/matex/pkg/core/httpx"
 	"github.com/smallnest/matex/pkg/core/obs"
 	"github.com/smallnest/matex/pkg/core/verticle"
@@ -63,7 +64,7 @@ func (s *grpcService) Setup(ctx context.Context, env *verticle.Env) error {
 	// A peer client. Dialing here is deliberate: an unreachable
 	// dependency should fail the startup, not the first request.
 	if s.cfg.Target != "" {
-		conn, err := env.GRPCClient(ctx, s.cfg.Target)
+		conn, err := grpcx.DialEnv(ctx, env, s.cfg.Target)
 		if err != nil {
 			return err
 		}
@@ -99,7 +100,7 @@ func main() {
 	conf := flag.String("conf", "examples/grpc/config.yaml", "config file")
 	flag.Parse()
 
-	if err := verticle.Run(context.Background(), &grpcService{}, verticle.WithConf(*conf)); err != nil {
+	if err := verticle.Run(context.Background(), &grpcService{}, verticle.WithConf(*conf), verticle.With(grpcx.Module())); err != nil {
 		fmt.Fprintln(os.Stderr, "fatal:", err)
 		os.Exit(1)
 	}

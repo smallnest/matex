@@ -46,6 +46,7 @@ func TestConfigSelectsThePath(t *testing.T) {
 }
 
 func TestRuntimeFlipTakesEffectOnTheNextRequest(t *testing.T) {
+	t.Cleanup(func() { feature.Set("beta-search", false) })
 	h := newTestHandler(t, map[string]bool{"beta-search": false})
 	if rec := get(t, h, http.MethodGet, "/api/v1/flags"); !strings.Contains(rec.Body.String(), `"beta-search":false`) {
 		t.Fatalf("before: %s", rec.Body.String())

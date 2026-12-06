@@ -53,7 +53,7 @@ func (s *redisService) Setup(_ context.Context, env *verticle.Env) error {
 	if err := env.DecodeService(&s.cfg); err != nil {
 		return err
 	}
-	rc, ok := env.Redis()
+	rc, ok := redis.From(env)
 	if !ok {
 		return errors.New("rediscache: the `redis:` section is required (start Redis first: make dev)")
 	}
@@ -139,13 +139,10 @@ func (s *redisService) lock(ctx context.Context, r *http.Request) (any, error) {
 	}
 	defer func() { _ = l.Release(ctx) }()
 
-	// Reentrancy: this nested Lock returns the same lease at once instead
-	// of waiting behind itself; its Release drops one of the two levels.
-	inner, err := s.rc.Lock(ctx, key)
-	if err != nil {
+	if err := l.Reenter(ctx); err != nil {
 		return nil, err
 	}
-	defer func() { _ = inner.Release(ctx) }()
+	defer func() { _ = l.Release(ctx) }()
 
 	select {
 	case <-ctx.Done():
@@ -185,7 +182,7 @@ func main() {
 	conf := flag.String("conf", "examples/redis/config.yaml", "config file")
 	flag.Parse()
 
-	if err := verticle.Run(context.Background(), &redisService{}, verticle.WithConf(*conf)); err != nil {
+	if err := verticle.Run(context.Background(), &redisService{}, verticle.WithConf(*conf), verticle.With(redis.Module())); err != nil {
 		fmt.Fprintln(os.Stderr, "fatal:", err)
 		os.Exit(1)
 	}

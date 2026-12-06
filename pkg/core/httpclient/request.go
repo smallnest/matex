@@ -19,25 +19,56 @@ import (
 	"github.com/smallnest/matex/pkg/core/retry"
 )
 
-// Request is one outgoing call in the making. Its methods return it so
-// they chain; it is not safe for concurrent use and is meant to live for
-// a single call.
-type Request struct {
-	c       *Client
-	ctx     context.Context
-	method  string
-	path    string
-	query   url.Values
-	headers http.Header
-	body    bodySource
+const (
+	maxBody = 32 << 20
+	maxLine = 1 << 20
+)
 
-	timeout time.Duration
-	retries int
-	unsafe  bool
-	noRetry bool
+// Response is a successful (2xx) reply with its body already read.
+type Response struct {
+	Status    int
+	Header    http.Header
+	Body      []byte
+	URL       *url.URL
+	RequestID string
 }
 
-// Query adds a query parameter.
+// Text returns the body as a string.
+func (r *Response) Text() string { return string(r.Body) }
+
+// JSON decodes the body into v. An empty body decodes to no-op.
+func (r *Response) JSON(v any) error { return r.decode(v) }
+
+func (r *Response) decode(v any) error {
+	if v == nil || len(bytes.TrimSpace(r.Body)) == 0 {
+		return nil
+	}
+	if err := jsonx.Unmarshal(r.Body, v); err != nil {
+		u := ""
+		if r.URL != nil {
+			u = r.URL.Redacted()
+		}
+		return fmt.Errorf("httpclient: decode %s body: %w", u, err)
+	}
+	return nil
+}
+
+// Request is one outgoing call in the making.
+type Request struct {
+	c         *Client
+	ctx       context.Context
+	method    string
+	path      string
+	query     url.Values
+	headers   http.Header
+	body      bodySource
+	timeout   time.Duration
+	retries   int
+	unsafe    bool
+	noRetry   bool
+	retryWhen func(error) bool
+}
+
 func (r *Request) Query(key string, value any) *Request {
 	if r.query == nil {
 		r.query = url.Values{}
@@ -46,8 +77,6 @@ func (r *Request) Query(key string, value any) *Request {
 	return r
 }
 
-// QueryValues merges a url.Values into the query string. Slice values
-// stay repeated parameters.
 func (r *Request) QueryValues(v url.Values) *Request {
 	if len(v) == 0 {
 		return r
@@ -61,7 +90,6 @@ func (r *Request) QueryValues(v url.Values) *Request {
 	return r
 }
 
-// Header sets a request header, replacing any default of the same name.
 func (r *Request) Header(key, value string) *Request {
 	if r.headers == nil {
 		r.headers = http.Header{}
@@ -70,61 +98,50 @@ func (r *Request) Header(key, value string) *Request {
 	return r
 }
 
-// JSONBody sends v as a JSON body and sets Content-Type. Encoding
-// happens at send time; an unencodable value (a channel, a NaN) comes
-// back from Send rather than panicking.
 func (r *Request) JSONBody(v any) *Request {
 	r.body = bodySource{value: v, kind: bodyJSON}
 	return r
 }
 
-// Body sends the reader as the raw request body. With respect to
-// retries, a reader is not assumed rewindable: a retry re-reads it only
-// when it implements io.Seeker and has been rewound.
 func (r *Request) Body(rd io.Reader) *Request {
 	r.body = bodySource{reader: rd, kind: bodyReader}
 	return r
 }
 
-// FormValues sends v as application/x-www-form-urlencoded.
 func (r *Request) FormValues(v url.Values) *Request {
 	r.body = bodySource{value: v, kind: bodyForm}
 	return r
 }
 
-// Timeout overrides the client's per-attempt timeout for this request.
 func (r *Request) Timeout(d time.Duration) *Request {
 	r.timeout = d
 	return r
 }
 
-// Retries overrides the client's retry budget for this request.
 func (r *Request) Retries(n int) *Request {
-	r.retries = n
 	if n < 0 {
-		r.retries = 0
+		n = 0
 	}
+	r.retries = n
 	return r
 }
 
-// NoRetry disables retries for this request, e.g. a payment call whose
-// idempotency is not guaranteed downstream.
 func (r *Request) NoRetry() *Request {
 	r.noRetry = true
 	return r
 }
 
-// UnsafeRetry lets a non-idempotent method (POST, PATCH) be retried on
-// 5xx and 429 as well as transport errors. Use it only when the endpoint
-// is idempotent in effect — an idempotency key, an upsert, a query-like
-// POST.
 func (r *Request) UnsafeRetry() *Request {
 	r.unsafe = true
 	return r
 }
 
-// WithContext replaces the request's context, for passing it through a
-// builder step in another package.
+// RetryWhen overrides the retryability predicate (default Retryable).
+func (r *Request) RetryWhen(fn func(error) bool) *Request {
+	r.retryWhen = fn
+	return r
+}
+
 func (r *Request) WithContext(ctx context.Context) *Request {
 	if ctx != nil {
 		r.ctx = ctx
@@ -132,7 +149,6 @@ func (r *Request) WithContext(ctx context.Context) *Request {
 	return r
 }
 
-// Body kind.
 type bodyKind int
 
 const (
@@ -142,40 +158,25 @@ const (
 	bodyReader
 )
 
-// bodySource is the request body before it is rendered. Rendering is
-// deferred so JSONBody is called in the middle of a chain without the
-// encoding error interrupting it.
 type bodySource struct {
 	kind   bodyKind
 	value  any
 	reader io.Reader
 }
 
-func (b bodySource) render() ([]byte, io.Reader, string, error) {
-	switch b.kind {
-	case bodyJSON:
-		raw, err := jsonx.Marshal(b.value)
-		if err != nil {
-			return nil, nil, "", fmt.Errorf("encode json body: %w", err)
-		}
-		return raw, nil, "application/json", nil
-	case bodyForm:
-		v, ok := b.value.(url.Values)
-		if !ok {
-			return nil, nil, "", fmt.Errorf("httpclient: FormValues expects url.Values, got %T", b.value)
-		}
-		return []byte(v.Encode()), nil, "application/x-www-form-urlencoded", nil
-	case bodyReader:
-		return nil, b.reader, "", nil
-	}
-	return nil, nil, "", nil
+type preparedRequest struct {
+	url         *url.URL
+	rawBody     []byte
+	reader      io.Reader
+	seeker      io.Seeker
+	startOffset int64
+	contentType string
 }
 
-func (r *Request) buildHTTPRequest(ctx context.Context, accept string) (*url.URL, *http.Request, error) {
-	c := r.c
-	u, err := c.resolve(r.path)
+func (r *Request) prepare() (*preparedRequest, error) {
+	u, err := r.c.resolve(r.path)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	if len(r.query) > 0 {
 		q := u.Query()
@@ -184,175 +185,186 @@ func (r *Request) buildHTTPRequest(ctx context.Context, accept string) (*url.URL
 		}
 		u.RawQuery = q.Encode()
 	}
-
-	req, err := http.NewRequestWithContext(ctx, r.method, u.String(), nil)
-	if err != nil {
-		return nil, nil, fmt.Errorf("httpclient: %w", err)
+	p := &preparedRequest{url: u}
+	switch r.body.kind {
+	case bodyJSON:
+		raw, err := jsonx.Marshal(r.body.value)
+		if err != nil {
+			return nil, fmt.Errorf("httpclient: %s %s: encode json body: %w", r.method, u.Redacted(), err)
+		}
+		p.rawBody = raw
+		p.contentType = "application/json"
+	case bodyForm:
+		v, ok := r.body.value.(url.Values)
+		if !ok {
+			return nil, fmt.Errorf("httpclient: %s %s: FormValues expects url.Values, got %T", r.method, u.Redacted(), r.body.value)
+		}
+		p.rawBody = []byte(v.Encode())
+		p.contentType = "application/x-www-form-urlencoded"
+	case bodyReader:
+		p.reader = r.body.reader
+		if s, ok := r.body.reader.(io.Seeker); ok {
+			pos, err := s.Seek(0, io.SeekCurrent)
+			if err != nil {
+				return nil, fmt.Errorf("httpclient: inspect body position: %w", err)
+			}
+			p.seeker = s
+			p.startOffset = pos
+		}
 	}
-	for k, v := range c.cfg.Headers {
+	return p, nil
+}
+
+func (r *Request) buildHTTPRequest(ctx context.Context, p *preparedRequest, accept string) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, r.method, p.url.String(), nil)
+	if err != nil {
+		return nil, fmt.Errorf("httpclient: %w", err)
+	}
+	for k, v := range r.c.cfg.Headers {
 		req.Header.Set(k, v)
 	}
-	if c.cfg.Bearer != "" {
-		req.Header.Set("Authorization", "Bearer "+c.cfg.Bearer)
-	} else if c.cfg.BasicAuth[0] != "" {
-		req.SetBasicAuth(c.cfg.BasicAuth[0], c.cfg.BasicAuth[1])
+	if r.c.cfg.Bearer != "" {
+		req.Header.Set("Authorization", "Bearer "+r.c.cfg.Bearer)
+	} else if r.c.cfg.BasicAuth[0] != "" {
+		req.SetBasicAuth(r.c.cfg.BasicAuth[0], r.c.cfg.BasicAuth[1])
 	}
 	if accept != "" {
 		req.Header.Set("Accept", accept)
 	}
-
-	if r.body.kind != bodyNone {
-		raw, rd, ctype, err := r.body.render()
-		if err != nil {
-			return nil, nil, fmt.Errorf("httpclient: %s %s: %w", r.method, u.Redacted(), err)
+	if p.rawBody != nil {
+		raw := p.rawBody
+		req.ContentLength = int64(len(raw))
+		req.Body = io.NopCloser(bytes.NewReader(raw))
+		req.GetBody = func() (io.ReadCloser, error) {
+			return io.NopCloser(bytes.NewReader(raw)), nil
 		}
-		if rd != nil {
-			if s, ok := rd.(io.Seeker); ok {
-				if _, err := s.Seek(0, io.SeekStart); err != nil {
-					return nil, nil, fmt.Errorf("httpclient: rewind body: %w", err)
-				}
-				req.GetBody = func() (io.ReadCloser, error) {
-					if _, err := s.Seek(0, io.SeekStart); err != nil {
-						return nil, err
-					}
-					return io.NopCloser(rd), nil
-				}
+	} else if p.reader != nil {
+		if p.seeker != nil {
+			if _, err := p.seeker.Seek(p.startOffset, io.SeekStart); err != nil {
+				return nil, fmt.Errorf("httpclient: rewind body: %w", err)
 			}
-			req.Body = io.NopCloser(rd)
-		} else {
-			req.ContentLength = int64(len(raw))
-			req.Body = io.NopCloser(bytes.NewReader(raw))
+			s, off, rd := p.seeker, p.startOffset, p.reader
 			req.GetBody = func() (io.ReadCloser, error) {
-				return io.NopCloser(bytes.NewReader(raw)), nil
+				if _, err := s.Seek(off, io.SeekStart); err != nil {
+					return nil, err
+				}
+				return io.NopCloser(rd), nil
 			}
 		}
-		if ctype != "" {
-			req.Header.Set("Content-Type", ctype)
-		}
+		req.Body = io.NopCloser(p.reader)
 	}
-
+	if p.contentType != "" {
+		req.Header.Set("Content-Type", p.contentType)
+	}
 	for k, v := range r.headers {
 		req.Header[k] = slices.Clone(v)
 	}
-	// After the caller's headers: a caller-set traceparent is respected,
-	// mirroring the inbound side.
 	obs.InjectHTTP(r.ctx, req.Header)
-	return u, req, nil
+	return req, nil
 }
 
-// attempt runs one try: build, send, read the bounded body, classify.
-func (r *Request) attempt(attemptNum int) (*Response, error) {
-	c := r.c
-	ctx := r.ctx
+func (r *Request) sendRaw(ctx context.Context, p *preparedRequest, accept string, streamMode bool, attemptNum int) (*http.Response, time.Time, error) {
+	httpClient := r.c.http
+	if streamMode {
+		httpClient = r.c.streamHTTP
+	}
+	req, err := r.buildHTTPRequest(ctx, p, accept)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	start := time.Now()
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		he := &Error{Method: r.method, URL: p.url.Redacted(), Retryable: isTransportError(err), cause: err}
+		logAttempt(r.ctx, r.method, p.url, attemptNum, 0, time.Since(start), he)
+		return nil, start, he
+	}
+	return resp, start, nil
+}
+
+func (r *Request) attempt(ctx context.Context, p *preparedRequest, attemptNum int) (*Response, error) {
 	timeout := r.timeout
 	if timeout <= 0 {
-		timeout = c.cfg.Timeout
+		timeout = r.c.cfg.Timeout
 	}
 	actx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	u, req, err := r.buildHTTPRequest(actx, "")
+	resp, start, err := r.sendRaw(actx, p, "", false, attemptNum)
 	if err != nil {
-		return nil, err
-	}
-
-	start := time.Now()
-	resp, err := c.http.Do(req)
-	if err != nil {
-		err = &Error{Method: r.method, URL: u.Redacted(), Retryable: isTransportError(err), cause: err}
-		logAttempt(ctx, r.method, u, attemptNum, 0, time.Since(start), err)
 		return nil, err
 	}
 	defer resp.Body.Close()
 
 	b, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+	reqID := resp.Header.Get("X-Request-ID")
 	if readErr != nil {
-		out := &Response{Status: resp.StatusCode, Header: resp.Header, Body: b, URL: u, RequestID: resp.Header.Get("X-Request-ID")}
-		err = &Error{Method: r.method, URL: u.Redacted(), Status: resp.StatusCode, Body: b,
-			Header: resp.Header, RequestID: resp.Header.Get("X-Request-ID"), Retryable: true,
-			cause: readErr}
-		logAttempt(ctx, r.method, u, attemptNum, resp.StatusCode, time.Since(start), err)
+		out := &Response{Status: resp.StatusCode, Header: resp.Header, Body: b, URL: p.url, RequestID: reqID}
+		err = &Error{Method: r.method, URL: p.url.Redacted(), Status: resp.StatusCode, Body: b,
+			Header: resp.Header, RequestID: reqID, Retryable: true, cause: readErr}
+		logAttempt(r.ctx, r.method, p.url, attemptNum, resp.StatusCode, time.Since(start), err)
 		return out, err
 	}
 	if len(b) > maxBody {
-		err = &Error{Method: r.method, URL: u.Redacted(), Status: resp.StatusCode,
-			Header: resp.Header, RequestID: resp.Header.Get("X-Request-ID"), Retryable: false,
+		err = &Error{Method: r.method, URL: p.url.Redacted(), Status: resp.StatusCode,
+			Header: resp.Header, RequestID: reqID, Retryable: false,
 			cause: fmt.Errorf("httpclient: response body exceeded %d bytes", maxBody)}
-		logAttempt(ctx, r.method, u, attemptNum, resp.StatusCode, time.Since(start), err)
+		logAttempt(r.ctx, r.method, p.url, attemptNum, resp.StatusCode, time.Since(start), err)
 		return nil, err
 	}
 
-	out := &Response{Status: resp.StatusCode, Header: resp.Header, Body: b, URL: u, RequestID: resp.Header.Get("X-Request-ID")}
-	logAttempt(ctx, r.method, u, attemptNum, resp.StatusCode, time.Since(start), nil)
+	out := &Response{Status: resp.StatusCode, Header: resp.Header, Body: b, URL: p.url, RequestID: reqID}
+	logAttempt(r.ctx, r.method, p.url, attemptNum, resp.StatusCode, time.Since(start), nil)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return out, statusError(r.method, u, resp, b)
+		return out, statusError(r.method, p.url, resp, b)
 	}
 	return out, nil
 }
 
-// execute sends the request, retrying through the breaker when asked,
-// and returns the final response.
-func (r *Request) execute() (*Response, error) {
+func (r *Request) retryCfg() retry.Config {
 	attempts := 1
 	if !r.noRetry {
 		attempts += r.retries
 	}
-	cfg := retry.Config{
+	return retry.Config{
 		Attempts:  attempts,
 		BaseDelay: r.c.cfg.BaseDelay,
 		MaxDelay:  5 * time.Second,
-		Retryable: func(err error) bool { return r.retryable(err) },
-		OnRetry: func(attempt int, err error, delay time.Duration) {
-			if e, ok := err.(*Error); ok && e.retryAfter > delay {
-				delay = e.retryAfter
+		Retryable: r.retryable,
+		DelayOverride: func(err error) (time.Duration, bool) {
+			var e *Error
+			if errors.As(err, &e) && e.retryAfter > 0 {
+				return e.retryAfter, true
 			}
+			return 0, false
+		},
+		OnRetry: func(attempt int, err error, delay time.Duration) {
 			obs.Debug(r.ctx, "httpclient retry", "method", r.method, "attempt", attempt,
 				"delay_ms", delay.Milliseconds(), "err", err)
 		},
 	}
+}
 
-	var (
-		attemptNum     int
-		lastRetryAfter time.Duration
-		lastErrAt      time.Time
-	)
+func (r *Request) execute() (*Response, error) {
+	p, err := r.prepare()
+	if err != nil {
+		return nil, err
+	}
+	var attemptNum int
 	call := func(ctx context.Context) (*Response, error) {
 		attemptNum++
-		if attemptNum > 1 && lastRetryAfter > 0 {
-			if rem := lastRetryAfter - time.Since(lastErrAt); rem > 0 {
-				t := time.NewTimer(rem)
-				select {
-				case <-ctx.Done():
-					t.Stop()
-					return nil, ctx.Err()
-				case <-t.C:
-				}
-			}
-		}
-		lastRetryAfter = 0
-		rc := *r
-		rc.ctx = ctx
-		resp, err := rc.attempt(attemptNum)
-		if err != nil {
-			var e *Error
-			if errors.As(err, &e) && e.retryAfter > 0 {
-				lastRetryAfter = e.retryAfter
-				lastErrAt = time.Now()
-			}
-		}
-		return resp, err
+		return r.attempt(ctx, p, attemptNum)
 	}
 	if r.c.cfg.Breaker != nil {
 		return breaker.DoValue(r.ctx, r.c.cfg.Breaker, func(ctx context.Context) (*Response, error) {
-			return retry.DoValue(ctx, cfg, call)
+			return retry.DoValue(ctx, r.retryCfg(), call)
 		})
 	}
-	return retry.DoValue(r.ctx, cfg, call)
+	return retry.DoValue(r.ctx, r.retryCfg(), call)
 }
 
-// retryable is Retryable narrowed by the method's safety and body rewindability.
 func (r *Request) retryable(err error) bool {
-	if !Retryable(err) {
+	if errors.Is(err, breaker.ErrOpen) {
 		return false
 	}
 	if r.body.kind == bodyReader && r.body.reader != nil {
@@ -360,11 +372,15 @@ func (r *Request) retryable(err error) bool {
 			return false
 		}
 	}
+	if r.retryWhen != nil {
+		return r.retryWhen(err)
+	}
+	if !Retryable(err) {
+		return false
+	}
 	if idempotent(r.method) || r.unsafe {
 		return true
 	}
-	// A 5xx or 429 on POST may mean the write happened; only a failure to
-	// reach the server is safe to replay.
 	var e *Error
 	if errors.As(err, &e) {
 		return e.Status == 0
@@ -372,13 +388,8 @@ func (r *Request) retryable(err error) bool {
 	return true
 }
 
-// Do sends the request and returns the Response. The body is already
-// read and closed, so Response.Body is a []byte — after Do returns the
-// connection is free for reuse regardless of what the caller does.
 func (r *Request) Do() (*Response, error) { return r.execute() }
 
-// Bytes sends the request and returns the body. A non-2xx status
-// returns the *Error; its Body holds the response for inspection.
 func (r *Request) Bytes() ([]byte, error) {
 	resp, err := r.execute()
 	if err != nil {
@@ -387,9 +398,6 @@ func (r *Request) Bytes() ([]byte, error) {
 	return resp.Body, nil
 }
 
-// Send sends the request and decodes a JSON response into v. A 204 or an
-// empty body leaves v untouched and returns nil, so callers can pass an
-// optional output pointer.
 func (r *Request) Send(v any) error {
 	resp, err := r.execute()
 	if err != nil {
@@ -398,89 +406,77 @@ func (r *Request) Send(v any) error {
 	return resp.decode(v)
 }
 
-// Error sends the request and returns nil for 2xx, the *Error otherwise.
-// Use it for fire-and-forget calls and webhooks that answer 204.
 func (r *Request) Error() error {
 	_, err := r.execute()
 	return err
 }
 
-// Text sends the request and returns the body as a string.
 func (r *Request) Text() (string, error) {
 	b, err := r.Bytes()
 	return string(b), err
 }
 
-// Lines sends the request and calls fn for each line of the response
-// body, streaming it. It suits server-sent events and newline-delimited
-// JSON; fn returning an error stops reading and returns that error.
-//
-// Lines is a single attempt: a stream that has started cannot be
-// replayed for the receiver, so retries do not apply.
-func (r *Request) Lines(fn func(line []byte) error) error {
-	run := func(ctx context.Context) error {
-		actx := ctx
-		if r.timeout > 0 {
-			var cancel context.CancelFunc
-			actx, cancel = context.WithTimeout(ctx, r.timeout)
-			defer cancel()
-		}
-		u, req, err := r.buildHTTPRequest(actx, "text/event-stream")
+// Stream sends the request (with initial-connection retries + breaker) and
+// returns the open 2xx *http.Response for streaming reads. The caller owns
+// closing resp.Body.
+func (r *Request) Stream(accept string) (*http.Response, error) {
+	p, err := r.prepare()
+	if err != nil {
+		return nil, err
+	}
+	var attemptNum int
+	open := func(ctx context.Context) (*http.Response, error) {
+		attemptNum++
+		resp, start, err := r.sendRaw(ctx, p, accept, true, attemptNum)
 		if err != nil {
-			return err
+			return nil, err
 		}
-		start := time.Now()
-		resp, err := r.c.http.Do(req)
-		if err != nil {
-			err = &Error{Method: r.method, URL: u.Redacted(), Retryable: isTransportError(err), cause: err}
-			logAttempt(ctx, r.method, u, 1, 0, time.Since(start), err)
-			return err
-		}
-		defer resp.Body.Close()
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			b, _ := io.ReadAll(io.LimitReader(resp.Body, maxBody))
-			err = statusError(r.method, u, resp, b)
-			logAttempt(ctx, r.method, u, 1, resp.StatusCode, time.Since(start), err)
-			return err
+			b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+			_ = resp.Body.Close()
+			se := statusError(r.method, p.url, resp, b)
+			logAttempt(r.ctx, r.method, p.url, attemptNum, resp.StatusCode, time.Since(start), se)
+			return nil, se
 		}
-		logAttempt(ctx, r.method, u, 1, resp.StatusCode, time.Since(start), nil)
-		sc := bufio.NewScanner(resp.Body)
-		sc.Buffer(make([]byte, 0, 64<<10), maxLine)
-		for sc.Scan() {
-			if err := fn(sc.Bytes()); err != nil {
-				return &streamAbortError{err: err}
-			}
-		}
-		if err := sc.Err(); err != nil {
-			return &Error{Method: r.method, URL: u.Redacted(), Status: resp.StatusCode, Retryable: true, cause: err}
-		}
-		return nil
+		logAttempt(r.ctx, r.method, p.url, attemptNum, resp.StatusCode, time.Since(start), nil)
+		return resp, nil
 	}
-
-	var err error
 	if r.c.cfg.Breaker != nil {
-		err = r.c.cfg.Breaker.Do(r.ctx, run)
-	} else {
-		err = run(r.ctx)
+		return breaker.DoValue(r.ctx, r.c.cfg.Breaker, func(ctx context.Context) (*http.Response, error) {
+			return retry.DoValue(ctx, r.retryCfg(), open)
+		})
 	}
-	var abort *streamAbortError
-	if errors.As(err, &abort) {
-		return abort.err
-	}
-	return err
+	return retry.DoValue(r.ctx, r.retryCfg(), open)
 }
 
-type streamAbortError struct{ err error }
+// Lines sends the request and calls fn for each line of the response body.
+// Stopping early via fn does not trip the circuit breaker.
+func (r *Request) Lines(fn func(line []byte) error) error {
+	reqCopy := *r
+	reqCopy.noRetry = true
+	if r.timeout > 0 {
+		var cancel context.CancelFunc
+		reqCopy.ctx, cancel = context.WithTimeout(r.ctx, r.timeout)
+		defer cancel()
+	}
+	resp, err := reqCopy.Stream("text/event-stream")
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
 
-func (e *streamAbortError) Error() string { return e.err.Error() }
-func (e *streamAbortError) Unwrap() error { return e.err }
-
-const (
-	// maxBody bounds how much of a response is read into memory.
-	maxBody = 32 << 20
-	// maxLine bounds one streamed line.
-	maxLine = 1 << 20
-)
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 0, 64<<10), maxLine)
+	for sc.Scan() {
+		if err := fn(sc.Bytes()); err != nil {
+			return err
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return &Error{Method: r.method, URL: resp.Request.URL.Redacted(), Status: resp.StatusCode, Retryable: true, cause: err}
+	}
+	return nil
+}
 
 // String renders the request as "METHOD url" without sending it.
 func (r *Request) String() string {

@@ -2,178 +2,165 @@ package queue
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"time"
 
 	"github.com/smallnest/matex/pkg/core/db"
-	"github.com/smallnest/matex/pkg/core/errs"
+	"github.com/smallnest/matex/pkg/core/id"
 	"github.com/smallnest/matex/pkg/core/obs"
 )
 
-// Batch is a group of jobs whose completion is tracked. When every job has
-// finished — succeeded or failed — the batch's hooks run once, in the
-// worker that recorded the last outcome. A batch is built and then
-// dispatched:
-//
-//	b, err := q.Batch(ctx, []queue.Job{a, b, c}, queue.OnQueue("mails"))
-//	if err != nil { ... }
-//	b.Name = "welcome"
-//	b.OnSuccess(func(ctx context.Context, b *queue.Batch) error { return mark(ctx) })
-//	b.OnFailure(func(ctx context.Context, b *queue.Batch) error { return warn(ctx, b.Failed) })
-//	err = b.Dispatch(ctx, q)
-//
-// The table counts jobs; the hook functions live in this process, so a
-// batch dispatched inside db.WithTx must be dispatched again after the
-// commit (hooks cannot be stored). Callbacks run with a detached context
-// that is cancelled when the worker does not finish within DefaultLease.
+const maxBatchHooks = 4096
+
+// Batch tracks a group of dispatched jobs as a single logical unit.
 type Batch struct {
-	// ID names the batch; [InBatch] adds jobs to it. A job added after
-	// Dispatch but completed before the batch's own jobs can make the
-	// batch finish early.
-	ID string
-	// Name is a label for humans.
-	Name string
-	// Total is the number of jobs stored by Dispatch.
-	Total int
-	// Failed is the number of jobs that failed for good.
-	Failed int
-	// Cancelled reports whether Cancel ran.
-	Cancelled bool
+	ID         string
+	Name       string
+	Total      int
+	Pending    func() int
+	Failed     int
+	Cancelled  bool
+	CreatedAt  time.Time
+	FinishedAt *time.Time
 
-	pending    int
-	finishedAt *time.Time
-	dispatched bool
-	opts       []DispatchOption
-	members    []batchJob
-	hooks      *batchHooks
-}
-
-type batchJob struct {
-	job  Job
-	opts []DispatchOption
+	jobs    []Job
+	jobOpts [][]DispatchOption
+	pending int
+	hooks   *batchHooks
 }
 
 type batchHooks struct {
-	success, failure, finally []func(context.Context, *Batch) error
+	mu        sync.Mutex
+	onSuccess []func(context.Context, *Batch) error
+	onFailure []func(context.Context, *Batch) error
+	onFinally []func(context.Context, *Batch) error
 }
 
-// Pending is the number of jobs not finished yet. A cancelled batch has
-// none: its remaining jobs were removed.
-func (b *Batch) Pending() int {
-	if b.Cancelled {
-		return 0
-	}
-	return b.pending
+func (b *Batch) Done() bool {
+	return b.FinishedAt != nil || b.Cancelled
 }
 
-// Done reports whether all jobs finished or the batch was cancelled.
-func (b *Batch) Done() bool { return b.finishedAt != nil || b.Cancelled }
+func (b *Batch) HasFailures() bool {
+	return b.Failed > 0
+}
 
-// OnSuccess registers hooks that run once when every job succeeded. Call
-// it before Dispatch.
+// OnSuccess registers hooks invoked once when every batch job succeeds.
 func (b *Batch) OnSuccess(fn ...func(context.Context, *Batch) error) *Batch {
-	b.hooks.success = append(b.hooks.success, fn...)
+	if b.hooks != nil {
+		b.hooks.mu.Lock()
+		b.hooks.onSuccess = append(b.hooks.onSuccess, fn...)
+		b.hooks.mu.Unlock()
+	}
 	return b
 }
 
-// OnFailure registers hooks that run once when at least one job failed for
-// good. Call it before Dispatch.
+// OnFailure registers hooks invoked when the batch finishes with one or more failures.
 func (b *Batch) OnFailure(fn ...func(context.Context, *Batch) error) *Batch {
-	b.hooks.failure = append(b.hooks.failure, fn...)
+	if b.hooks != nil {
+		b.hooks.mu.Lock()
+		b.hooks.onFailure = append(b.hooks.onFailure, fn...)
+		b.hooks.mu.Unlock()
+	}
 	return b
 }
 
-// OnFinally registers hooks that run once, after OnSuccess or OnFailure.
-// Call it before Dispatch.
+// OnFinally registers hooks always invoked when the batch finishes.
 func (b *Batch) OnFinally(fn ...func(context.Context, *Batch) error) *Batch {
-	b.hooks.finally = append(b.hooks.finally, fn...)
+	if b.hooks != nil {
+		b.hooks.mu.Lock()
+		b.hooks.onFinally = append(b.hooks.onFinally, fn...)
+		b.hooks.mu.Unlock()
+	}
 	return b
 }
 
-// Batch starts a batch of jobs. Nothing is stored until
-// (*Batch).Dispatch; opts apply to every job, and Add's options override
-// them per job.
+// BatchOption configures a new Batch.
+type BatchOption func(*Batch)
+
+// WithBatchName sets the human-readable batch name.
+func WithBatchName(name string) BatchOption { return func(b *Batch) { b.Name = name } }
+
+// Batch creates an unsent Batch builder initialized with jobs.
 func (q *Queue) Batch(ctx context.Context, jobs []Job, opts ...DispatchOption) (*Batch, error) {
-	b := &Batch{ID: newID(q.now()), opts: opts, hooks: newBatchHooks()}
+	now := q.now(ctx)
+	b := &Batch{
+		ID:        id.NewCompactAt(now),
+		CreatedAt: now,
+		hooks:     &batchHooks{},
+	}
+	b.Pending = func() int { return b.pending }
 	for _, j := range jobs {
-		b.members = append(b.members, batchJob{job: j})
+		if err := b.Add(j, opts...); err != nil {
+			return nil, err
+		}
 	}
 	return b, nil
 }
 
-// Add appends a job to a batch that has not been dispatched.
+// Add appends a job to the batch before Dispatch.
 func (b *Batch) Add(job Job, opts ...DispatchOption) error {
-	if b.dispatched {
-		return errors.New("queue: batch already dispatched")
+	if _, err := jobName(job); err != nil {
+		return err
 	}
-	b.members = append(b.members, batchJob{job: job, opts: opts})
+	b.jobs = append(b.jobs, job)
+	b.jobOpts = append(b.jobOpts, append([]DispatchOption(nil), opts...))
+	b.Total++
+	b.pending++
 	return nil
 }
 
-// Dispatch stores the batch and its jobs, all or nothing, and marks the
-// batch ready. Jobs are not run until a worker claims them.
+// Dispatch persists the batch and all queued jobs atomically. Empty batches
+// finish immediately and fire success + finally hooks.
 func (b *Batch) Dispatch(ctx context.Context, q *Queue, opts ...DispatchOption) error {
-	if b.dispatched {
-		return errors.New("queue: batch already dispatched")
+	now := q.now(ctx)
+	created := now.UnixNano()
+	var finished *int64
+	if len(b.jobs) == 0 {
+		t := now
+		b.FinishedAt = &t
+		finished = &created
 	}
-	now := q.now()
-	args := make([]insertArg, len(b.members))
-	for i, m := range b.members {
-		name, err := jobName(m.job)
+
+	b.Total = len(b.jobs)
+	b.pending = len(b.jobs)
+
+	rows := make([]insertArg, len(b.jobs))
+	for i, j := range b.jobs {
+		perJob := make([]DispatchOption, 0, len(opts)+len(b.jobOpts[i])+1)
+		perJob = append(perJob, opts...)
+		perJob = append(perJob, b.jobOpts[i]...)
+		perJob = append(perJob, InBatch(b.ID))
+		spec, name, payload, err := prepare(j, perJob)
 		if err != nil {
 			return err
 		}
-		combined := make([]DispatchOption, 0, len(b.opts)+len(opts)+len(m.opts))
-		combined = append(combined, b.opts...)
-		combined = append(combined, opts...)
-		combined = append(combined, m.opts...)
-		spec, payload, err := prepare(m.job, combined)
-		if err != nil {
+		rows[i] = insertArg{
+			id:          id.NewCompactAt(now),
+			queue:       spec.queue,
+			name:        name,
+			payload:     payload,
+			availableAt: availableAt(now, spec.delay, spec.after),
+			createdAt:   created,
+			timeout:     int64(spec.timeout),
+			tries:       spec.tries,
+			backoff:     backoffArg(spec.backoff),
+			maxExcs:     spec.maxExcs,
+			batchID:     b.ID,
+		}
+	}
+
+	err := q.db.WithTx(ctx, func(ctx context.Context, tx *db.Tx) error {
+		if _, err := tx.Exec(ctx,
+			`INSERT INTO job_batches (id, name, total, pending, failed, cancelled, created_at, finished_at) VALUES (?,?,?,?,0,FALSE,?,?)`,
+			b.ID, b.Name, b.Total, b.pending, created, finished); err != nil {
 			return err
 		}
-		if spec.batchID != "" && spec.batchID != b.ID {
-			return errs.Invalid(40001, "queue: a batch job cannot belong to another batch (%s)", spec.batchID)
-		}
-		avail := availableAt(now, spec.delay, spec.delayUntil)
-		args[i] = insertArg{
-			id: newID(now), queue: spec.queue, name: name, payload: payload,
-			availableAt: avail, createdAt: now.UnixNano(), timeout: nanos(spec.timeout),
-			tries: spec.tries, backoff: backoffArg(spec.backoff), maxExcs: spec.maxExcs,
-			batchID: b.ID,
-		}
-	}
-	var finishedAt *int64
-	if len(args) == 0 {
-		ts := now.UnixNano()
-		finishedAt = &ts
-	}
-	write := func(ctx context.Context, tx *db.Tx) error {
-		_, err := tx.Exec(ctx, `INSERT INTO job_batches (id, name, total, pending, failed, cancelled, finished_at, created_at)
-			VALUES (?, ?, ?, ?, 0, FALSE, ?, ?)`, b.ID, b.Name, len(args), len(args), finishedAt, now.UnixNano())
-		if err != nil {
-			return err
-		}
-		for _, a := range args {
-			if err := a.exec(ctx, tx); err != nil {
-				return err
-			}
-		}
-		return nil
-	}
-	// Inside a transaction the rows join it (through a savepoint), so they
-	// appear only if it commits. A second DB.WithTx would need a second
-	// connection, and a single-connection pool (SQLite) would wait on
-	// itself.
-	if err := q.withTx(ctx, write); err != nil {
+		return execInsertRows(ctx, tx, rows)
+	})
+	if err != nil {
 		return wrap("dispatch batch", err)
 	}
-	b.dispatched = true
-	b.Total = len(args)
-	b.pending = len(args)
-	if len(args) == 0 {
-		fin := now
-		b.finishedAt = &fin
+	if len(rows) == 0 {
 		if db.InTx(ctx) {
 			if err := db.AfterCommit(ctx, func(hctx context.Context) error {
 				q.callHooks(context.WithoutCancel(hctx), b)
@@ -181,9 +168,9 @@ func (b *Batch) Dispatch(ctx context.Context, q *Queue, opts ...DispatchOption) 
 			}); err != nil {
 				return wrap("dispatch batch", err)
 			}
-		} else {
-			q.callHooks(context.WithoutCancel(ctx), b)
+			return nil
 		}
+		q.callHooks(context.WithoutCancel(ctx), b)
 		return nil
 	}
 	if db.InTx(ctx) {
@@ -193,208 +180,229 @@ func (b *Batch) Dispatch(ctx context.Context, q *Queue, opts ...DispatchOption) 
 		}); err != nil {
 			return wrap("dispatch batch", err)
 		}
-	} else {
-		storeHooks(b.ID, b.hooks)
+		return nil
 	}
+	storeHooks(b.ID, b.hooks)
 	return nil
 }
 
-// withTx runs fn in a transaction that joins the caller's open queue
-// transaction when there is one. Use it instead of q.db.WithTx for writes
-// made on behalf of a caller inside db.WithTx (see (*Batch).Dispatch).
-func (q *Queue) withTx(ctx context.Context, fn func(context.Context, *db.Tx) error) error {
-	if tx := currentTx(ctx); tx != nil {
-		return tx.WithTx(ctx, fn)
-	}
-	return q.db.WithTx(ctx, fn)
-}
-
-type txKey struct{}
-
-// WithTx is db.WithTx for code that then calls queue methods in the same
-// transaction (Batch.Dispatch, for instance): the open *db.Tx travels in
-// the context, so those methods join it instead of asking a pool of one
-// connection for another. It nests like db.(*Tx).WithTx.
-func WithTx(ctx context.Context, q *db.DB, fn func(ctx context.Context, tx *db.Tx) error) error {
-	return q.WithTx(ctx, func(ctx context.Context, tx *db.Tx) error {
-		return fn(context.WithValue(ctx, txKey{}, tx), tx)
-	})
-}
-
-func currentTx(ctx context.Context) *db.Tx {
-	tx, _ := ctx.Value(txKey{}).(*db.Tx)
-	return tx
-}
-
-// Cancel removes the batch's unfinished jobs so no worker runs them, and
-// marks the batch cancelled. Jobs running right now are not stopped; their
-// outcome is ignored.
+// Cancel marks the batch as cancelled and drops remaining jobs.
 func (b *Batch) Cancel(ctx context.Context, q *Queue) error {
-	err := q.withTx(ctx, func(ctx context.Context, tx *db.Tx) error {
-		if _, err := tx.Exec(ctx, `DELETE FROM jobs WHERE batch_id = ?`, b.ID); err != nil {
-			return err
-		}
-		_, err := tx.Exec(ctx, `UPDATE job_batches SET cancelled = TRUE, pending = 0 WHERE id = ?`, b.ID)
+	if err := q.CancelBatch(ctx, b.ID); err != nil {
 		return err
-	})
-	if err != nil {
-		return wrap("cancel batch", err)
-	}
-	if db.InTx(ctx) {
-		if err := db.AfterCommit(ctx, func(context.Context) error {
-			deleteHooks(b.ID)
-			return nil
-		}); err != nil {
-			return wrap("cancel batch", err)
-		}
-	} else {
-		deleteHooks(b.ID)
 	}
 	b.Cancelled = true
 	b.pending = 0
 	return nil
 }
 
-// FindBatch loads a batch's counters.
-func (q *Queue) FindBatch(ctx context.Context, id string) (*Batch, error) {
-	r, err := q.db.QueryOne[batchRow](ctx,
-		`SELECT id, name, total, pending, failed, cancelled, finished_at, created_at FROM job_batches WHERE id = ?`, id)
-	if errors.Is(err, db.ErrNoRow) {
-		return nil, errs.NotFound(40401, "queue: batch not found")
+type batchRow struct {
+	ID         string `db:"id"`
+	Name       string `db:"name"`
+	Total      int    `db:"total"`
+	Pending    int    `db:"pending"`
+	Failed     int    `db:"failed"`
+	Cancelled  bool   `db:"cancelled"`
+	CreatedAt  int64  `db:"created_at"`
+	FinishedAt *int64 `db:"finished_at"`
+}
+
+func (r batchRow) toBatch() *Batch {
+	b := &Batch{
+		ID:        r.ID,
+		Name:      r.Name,
+		Total:     r.Total,
+		Failed:    r.Failed,
+		Cancelled: r.Cancelled,
+		CreatedAt: time.Unix(0, r.CreatedAt),
+		pending:   r.Pending,
+		hooks:     &batchHooks{},
 	}
+	b.Pending = func() int { return b.pending }
+	if r.FinishedAt != nil {
+		t := time.Unix(0, *r.FinishedAt)
+		b.FinishedAt = &t
+	}
+	return b
+}
+
+// FindBatch fetches batch metadata by ID.
+func (q *Queue) FindBatch(ctx context.Context, id string) (*Batch, error) {
+	r, err := db.QueryOne[batchRow](ctx, q.querier(ctx),
+		`SELECT id, name, total, pending, failed, cancelled, created_at, finished_at FROM job_batches WHERE id = ?`, id)
 	if err != nil {
 		return nil, wrap("find batch", err)
 	}
 	return r.toBatch(), nil
 }
 
-// CancelBatch removes the unfinished jobs of batch id, by ID alone.
+// CancelBatch cancels a batch and deletes any jobs belonging to it.
 func (q *Queue) CancelBatch(ctx context.Context, id string) error {
-	if _, err := q.FindBatch(ctx, id); err != nil {
-		return err
-	}
-	b := &Batch{ID: id}
-	return b.Cancel(ctx, q)
-}
-
-// settleBatch records one job's success ("") or failure (its id) in its
-// batch. The last outcome finishes the batch; the transition is a
-// conditional UPDATE, so only one worker sees it finish and runs the hooks.
-func (q *Queue) settleBatch(ctx context.Context, batchID, failedJobID string) {
-	if batchID == "" {
-		return
-	}
-	var finished *Batch
-	err := q.withTx(ctx, func(ctx context.Context, tx *db.Tx) error {
-		failed := 0
-		if failedJobID != "" {
-			failed = 1
+	now := q.now(ctx).UnixNano()
+	err := q.db.WithTx(ctx, func(ctx context.Context, tx *db.Tx) error {
+		if _, err := tx.Exec(ctx, `DELETE FROM jobs WHERE batch_id = ?`, id); err != nil {
+			return err
 		}
-		res, err := tx.Exec(ctx, `UPDATE job_batches SET pending = pending - 1, failed = failed + ?
-			WHERE id = ? AND pending > 0 AND cancelled = FALSE`, failed, batchID)
+		res, err := tx.Exec(ctx,
+			`UPDATE job_batches SET cancelled = TRUE, pending = 0, finished_at = COALESCE(finished_at, ?) WHERE id = ?`,
+			now, id)
 		if err != nil {
 			return err
 		}
-		if n, err := res.RowsAffected(); err != nil || n == 0 {
-			return nil
-		}
-		res, err = tx.Exec(ctx, `UPDATE job_batches SET finished_at = ? WHERE id = ? AND pending = 0 AND finished_at IS NULL`,
-			q.now().UnixNano(), batchID)
+		n, err := res.RowsAffected()
 		if err != nil {
 			return err
 		}
-		if n, err := res.RowsAffected(); err != nil || n == 0 {
-			return nil
-		}
-		r, err := tx.QueryOne[batchRow](ctx,
-			`SELECT id, name, total, pending, failed, cancelled, finished_at, created_at FROM job_batches WHERE id = ?`, batchID)
-		if err != nil {
-			return err
-		}
-		b := r.toBatch()
-		if exists(batchID) {
-			b.hooks = newBatchHooks()
-			q.takeHooks(batchID, b.hooks)
-		}
-		if b.pending == 0 {
-			finished = b
+		if n == 0 {
+			return db.ErrNoRow
 		}
 		return nil
 	})
 	if err != nil {
-		obs.Error(ctx, "queue: batch update failed", "batch", batchID, "err", err)
-		return
+		return wrap("cancel batch", err)
 	}
-	if finished != nil {
-		q.callHooks(context.WithoutCancel(ctx), finished)
+	if db.InTx(ctx) {
+		if err := db.AfterCommit(ctx, func(context.Context) error {
+			deleteHooks(id)
+			return nil
+		}); err != nil {
+			return wrap("cancel batch", err)
+		}
+		return nil
 	}
+	deleteHooks(id)
+	return nil
 }
 
-// callHooks runs a finished batch's hooks: failure hooks if any job
-// failed, otherwise success hooks, then finally hooks.
-func (q *Queue) callHooks(ctx context.Context, b *Batch) {
-	if b.hooks == nil {
+func (q *Queue) settleBatch(ctx context.Context, batchID, failedJobID string) {
+	if ctx.Err() != nil {
+		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		ctx = sctx
+	}
+	failedInc := 0
+	if failedJobID != "" {
+		failedInc = 1
+	}
+	now := q.now(ctx).UnixNano()
+
+	// finished_at MUST precede pending decrement so MySQL left-to-right SET evaluation sees prior pending == 1.
+	res, err := q.db.Exec(ctx,
+		`UPDATE job_batches
+		 SET finished_at = CASE WHEN pending = 1 THEN ? ELSE finished_at END,
+		     pending = pending - 1,
+		     failed = failed + ?
+		 WHERE id = ? AND pending > 0 AND cancelled = FALSE`,
+		now, failedInc, batchID)
+	if err != nil {
+		obs.Error(ctx, "queue settleBatch update error", "batch_id", batchID, "err", err)
 		return
 	}
-	h := b.hooks
-	if b.Failed > 0 {
-		runBatchHooks(ctx, b, "OnFailure", h.failure)
-	} else {
-		runBatchHooks(ctx, b, "OnSuccess", h.success)
+	aff, err := res.RowsAffected()
+	if err != nil || aff == 0 {
+		return
 	}
-	runBatchHooks(ctx, b, "OnFinally", h.finally)
+
+	r, err := q.db.QueryOne[batchRow](ctx,
+		`SELECT id, name, total, pending, failed, cancelled, created_at, finished_at FROM job_batches WHERE id = ?`,
+		batchID)
+	if err != nil {
+		obs.Error(ctx, "queue settleBatch reload error", "batch_id", batchID, "err", err)
+		return
+	}
+	if r.FinishedAt == nil {
+		return
+	}
+	b := r.toBatch()
+	if !takeHooks(batchID, b.hooks) {
+		return
+	}
+	q.callHooks(ctx, b)
+}
+
+func (q *Queue) callHooks(ctx context.Context, b *Batch) {
+	b.hooks.mu.Lock()
+	success := b.hooks.onSuccess
+	failure := b.hooks.onFailure
+	finally := b.hooks.onFinally
+	b.hooks.mu.Unlock()
+
+	if len(success)+len(failure)+len(finally) == 0 {
+		return
+	}
+	if !b.HasFailures() {
+		runBatchHooks(ctx, b, "OnSuccess", success)
+	} else {
+		runBatchHooks(ctx, b, "OnFailure", failure)
+	}
+	runBatchHooks(ctx, b, "OnFinally", finally)
 }
 
 func runBatchHooks(ctx context.Context, b *Batch, kind string, fns []func(context.Context, *Batch) error) {
-	// Hooks run on a detached context, so bound them: a stuck hook must
-	// not hold a worker slot forever.
 	for _, fn := range fns {
-		ctx, cancel := context.WithTimeout(ctx, DefaultLease)
-		if err := safeCall(ctx, func(ctx context.Context) error { return fn(ctx, b) }); err != nil {
-			obs.Error(ctx, "queue: batch hook failed", "hook", kind, "batch", b.ID, "err", err)
+		if fn == nil {
+			continue
 		}
-		cancel()
+		if err := safeCall(ctx, func(c context.Context) error { return fn(c, b) }); err != nil {
+			obs.Error(ctx, "queue batch hook error", "batch_id", b.ID, "hook", kind, "err", err)
+		}
 	}
 }
 
-// batchHookTable keeps hooks by batch ID for the process that dispatched
-// the batch, whichever goroutine finishes it. Another process has none.
-var batchHookTable struct {
-	mu   sync.Mutex
-	byID map[string]*batchHooks
+var batchHookTable = struct {
+	mu    sync.Mutex
+	m     map[string]*batchHooks
+	order []string
+}{
+	m: map[string]*batchHooks{},
 }
-
-func newBatchHooks() *batchHooks { return &batchHooks{} }
 
 func storeHooks(batchID string, h *batchHooks) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	empty := len(h.onSuccess) == 0 && len(h.onFailure) == 0 && len(h.onFinally) == 0
+	h.mu.Unlock()
+	if empty {
+		return
+	}
+
 	batchHookTable.mu.Lock()
 	defer batchHookTable.mu.Unlock()
-	if batchHookTable.byID == nil {
-		batchHookTable.byID = map[string]*batchHooks{}
+	if _, exists := batchHookTable.m[batchID]; !exists {
+		for len(batchHookTable.m) >= maxBatchHooks && len(batchHookTable.order) > 0 {
+			oldest := batchHookTable.order[0]
+			batchHookTable.order = batchHookTable.order[1:]
+			delete(batchHookTable.m, oldest)
+		}
+		batchHookTable.order = append(batchHookTable.order, batchID)
 	}
-	batchHookTable.byID[batchID] = h
+	batchHookTable.m[batchID] = h
 }
 
 func deleteHooks(batchID string) {
 	batchHookTable.mu.Lock()
-	defer batchHookTable.mu.Unlock()
-	delete(batchHookTable.byID, batchID)
+	delete(batchHookTable.m, batchID)
+	batchHookTable.mu.Unlock()
 }
 
-// takeHooks moves batchID's hooks into dst and forgets them, so a second
-// finishing worker (after a retried batch) cannot run them again.
-func (q *Queue) takeHooks(batchID string, dst *batchHooks) {
+func takeHooks(batchID string, dst *batchHooks) bool {
 	batchHookTable.mu.Lock()
-	defer batchHookTable.mu.Unlock()
-	if h, ok := batchHookTable.byID[batchID]; ok {
-		*dst = *h
-		delete(batchHookTable.byID, batchID)
+	src, ok := batchHookTable.m[batchID]
+	if ok {
+		delete(batchHookTable.m, batchID)
 	}
-}
-
-func exists(id string) bool {
-	batchHookTable.mu.Lock()
-	defer batchHookTable.mu.Unlock()
-	_, ok := batchHookTable.byID[id]
-	return ok
+	batchHookTable.mu.Unlock()
+	if !ok {
+		return false
+	}
+	src.mu.Lock()
+	defer src.mu.Unlock()
+	dst.mu.Lock()
+	dst.onSuccess = src.onSuccess
+	dst.onFailure = src.onFailure
+	dst.onFinally = src.onFinally
+	dst.mu.Unlock()
+	return true
 }

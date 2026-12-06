@@ -2,8 +2,8 @@ package idempotency
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/smallnest/matex/pkg/core/auth"
 	"github.com/smallnest/matex/pkg/core/errs"
 	"github.com/smallnest/matex/pkg/core/httpx"
 	"github.com/smallnest/matex/pkg/core/jsonx"
@@ -370,34 +371,19 @@ func TestOutcomeValue(t *testing.T) {
 	}
 	if v, err := (Outcome{Data: jsonx.Value(`[1,2]`)}).value(); err != nil {
 		t.Fatalf("array data: %v", err)
-	} else {
-		arr, ok := v.([]any)
-		if !ok || len(arr) != 2 {
-			t.Fatalf("v = %#v, want []any of two json.Numbers", v)
-		}
-		if num, ok := arr[0].(json.Number); !ok || string(num) != "1" {
-			t.Fatalf("arr[0] = %#v, want json.Number(1)", arr[0])
-		}
+	} else if raw, ok := v.(jsonx.Value); !ok || string(raw) != `[1,2]` {
+		t.Fatalf("v = %#v, want jsonx.Value(`[1,2]`)", v)
 	}
 }
 
-// TestOutcomeValuePreservesBigIntegers pins the uint64-id fix: ids beyond
-// 2^53 must survive a replay as exact digits, not as a rounded float64.
 func TestOutcomeValuePreservesBigIntegers(t *testing.T) {
 	v, err := (Outcome{Data: jsonx.Value(`{"id":9007199254740993}`)}).value()
 	if err != nil {
 		t.Fatalf("value: %v", err)
 	}
-	m, ok := v.(map[string]any)
-	if !ok {
+	raw, ok := v.(jsonx.Value)
+	if !ok || !strings.Contains(string(raw), "9007199254740993") {
 		t.Fatalf("v = %#v", v)
-	}
-	num, ok := m["id"].(json.Number)
-	if !ok {
-		t.Fatalf("id = %#v, want json.Number", m["id"])
-	}
-	if string(num) != "9007199254740993" {
-		t.Fatalf("id = %s, want the exact digits 9007199254740993", string(num))
 	}
 }
 
@@ -522,5 +508,82 @@ func TestRedisReplayPreservesEmptyCollectionsAndErrorDetails(t *testing.T) {
 	}
 	if !strings.Contains(e2.Body.String(), `"name":["required"]`) {
 		t.Fatalf("replayed 422 lost Details: %s", e2.Body.String())
+	}
+}
+
+func TestMiddlewareIDORIsolationAndPanicRelease(t *testing.T) {
+	store := NewMemoryWithLimit(16)
+	var calls atomic.Int32
+	srv := httpx.New(httpx.Config{Timeout: time.Second})
+	srv.Use(func(next httpx.HandlerFunc) httpx.HandlerFunc {
+		return func(ctx context.Context, r *http.Request) (any, error) {
+			if user := r.Header.Get("X-User"); user != "" {
+				ctx = auth.WithPrincipal(ctx, &auth.Principal{Subject: user})
+			}
+			return next(ctx, r)
+		}
+	})
+	srv.Use(Middleware(store, Config{}))
+	srv.Handle("POST", "/a", func(ctx context.Context, r *http.Request) (any, error) {
+		n := calls.Add(1)
+		if r.Header.Get("X-Panic") == "1" {
+			panic("boom")
+		}
+		p, _ := auth.FromContext(ctx)
+		return map[string]any{"user": p.Subject, "n": n}, nil
+	})
+	srv.Handle("POST", "/b", func(_ context.Context, _ *http.Request) (any, error) {
+		return map[string]any{"route": "b", "n": calls.Add(1)}, nil
+	})
+
+	post := func(path, user, key string, doPanic bool) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, nil)
+		req.Header.Set("Idempotency-Key", key)
+		req.Header.Set("X-User", user)
+		if doPanic {
+			req.Header.Set("X-Panic", "1")
+		}
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Same key, different users -> must NOT leak alice's outcome to bob.
+	rAlice := post("/a", "alice", "shared-k", false)
+	rBob := post("/a", "bob", "shared-k", false)
+	if !strings.Contains(rAlice.Body.String(), `"alice"`) || !strings.Contains(rBob.Body.String(), `"bob"`) {
+		t.Fatalf("IDOR leak: alice=%s bob=%s", rAlice.Body.String(), rBob.Body.String())
+	}
+
+	// Same key, same user, different path -> must NOT replay /a's response on /b.
+	rB := post("/b", "alice", "shared-k", false)
+	if !strings.Contains(rB.Body.String(), `"route":"b"`) {
+		t.Fatalf("cross-route leak: %s", rB.Body.String())
+	}
+
+	// Panic releases the key instead of locking 409 for 24h.
+	rPanic := post("/a", "alice", "panic-k", true)
+	if rPanic.Code != http.StatusInternalServerError {
+		t.Fatalf("panic status = %d", rPanic.Code)
+	}
+	rRetry := post("/a", "alice", "panic-k", false)
+	if rRetry.Code != http.StatusOK {
+		t.Fatalf("retry after panic status = %d body=%s", rRetry.Code, rRetry.Body.String())
+	}
+}
+
+func BenchmarkMemoryBegin(b *testing.B) {
+	store := NewMemoryWithLimit(100_000)
+	ctx := b.Context()
+	for i := range 10_000 {
+		_, _ = store.Begin(ctx, fmt.Sprintf("pre:%d", i), time.Minute)
+	}
+	b.ResetTimer()
+	b.ReportAllocs()
+	for b.Loop() {
+		_, err := store.Begin(ctx, fmt.Sprintf("hot:%d", b.N), time.Minute)
+		if err != nil {
+			b.Fatal(err)
+		}
 	}
 }

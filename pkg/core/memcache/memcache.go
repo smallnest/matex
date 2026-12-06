@@ -1,34 +1,36 @@
-// Package memcache wraps gomemcache with JSON helpers. gomemcache
-// predates context; timeouts are set on the client instead.
+// Package memcache wraps gomemcache with JSON helpers, safe TTL encoding,
+// and cache.Store compatibility.
 package memcache
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	gomc "github.com/bradfitz/gomemcache/memcache"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/smallnest/matex/pkg/core/jsonx"
 )
 
-// ErrMiss re-exports the cache-miss sentinel.
-var ErrMiss = gomc.ErrCacheMiss
+const maxRelativeTTLSeconds = 30 * 24 * 60 * 60
 
-// Config configures the client. Leave Addrs empty to disable memcache.
+// Config configures a Memcache client. Empty Addrs leaves Memcache disabled.
 type Config struct {
-	Addrs   []string      `json:"addrs" optional:""`
-	Timeout time.Duration `json:"timeout" default:"300ms"`
+	Addrs   []string      `json:"addrs" env:"MEMCACHE_ADDRS" optional:""`
+	Timeout time.Duration `json:"timeout" default:"500ms"`
 	MaxIdle int           `json:"max_idle" default:"16"`
 }
 
-// Client is the matex memcache client.
+// Client is the matex Memcache client.
 type Client struct {
 	mc *gomc.Client
+	sf singleflight.Group
 }
 
-// Open creates a client (no connectivity check — memcache has no ping;
-// the first command will fail if unreachable).
+// Open creates a Memcache client (lazily connects on first operation).
 func Open(cfg Config) *Client {
 	mc := gomc.New(cfg.Addrs...)
 	if cfg.Timeout > 0 {
@@ -40,45 +42,65 @@ func Open(cfg Config) *Client {
 	return &Client{mc: mc}
 }
 
-// SetJSON marshals v and stores it with a TTL (seconds granularity).
+// Singleflight returns the client-scoped request coalescing group for pkg/core/cache.
+func (c *Client) Singleflight() *singleflight.Group { return &c.sf }
+
+// SetJSON marshals v and stores it with ttl.
 func (c *Client) SetJSON(key string, v any, ttl time.Duration) error {
 	b, err := jsonx.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("memcache: marshal %s: %w", key, err)
 	}
-	if err := c.mc.Set(&gomc.Item{Key: key, Value: b, Expiration: seconds(ttl)}); err != nil {
+	return c.SetBytes(context.Background(), key, b, ttl)
+}
+
+// SetBytes stores raw bytes under key with ttl.
+func (c *Client) SetBytes(_ context.Context, key string, b []byte, ttl time.Duration) error {
+	exp, err := seconds(ttl)
+	if err != nil {
+		return err
+	}
+	if err := c.mc.Set(&gomc.Item{Key: key, Value: b, Expiration: exp}); err != nil {
 		return fmt.Errorf("memcache: set %s: %w", key, err)
 	}
 	return nil
 }
 
-// GetJSON fetches and unmarshals v; ok is false on a miss.
-func GetJSON[T any](c *Client, key string) (v T, ok bool, err error) {
+// GetBytes reads raw bytes for key; ok is false on miss.
+func (c *Client) GetBytes(_ context.Context, key string) ([]byte, bool, error) {
 	item, err := c.mc.Get(key)
 	if errors.Is(err, gomc.ErrCacheMiss) {
-		return v, false, nil
+		return nil, false, nil
 	}
 	if err != nil {
-		return v, false, fmt.Errorf("memcache: get %s: %w", key, err)
+		return nil, false, fmt.Errorf("memcache: get %s: %w", key, err)
 	}
-	if err := jsonx.Unmarshal(item.Value, &v); err != nil {
+	return item.Value, true, nil
+}
+
+// GetJSON fetches and unmarshals v; ok is false on cache miss.
+func GetJSON[T any](c *Client, key string) (v T, ok bool, err error) {
+	b, hit, err := c.GetBytes(context.Background(), key)
+	if err != nil || !hit {
+		return v, false, err
+	}
+	if err := jsonx.Unmarshal(b, &v); err != nil {
 		return v, false, fmt.Errorf("memcache: unmarshal %s: %w", key, err)
 	}
 	return v, true, nil
 }
 
-// seconds converts a TTL to memcached's unit. The protocol is whole
-// seconds, and truncating (500ms → 0) would mean "never expires"; a
-// positive TTL therefore rounds up to at least one second. Zero and
-// negative TTLs keep their meaning (0 = never expire).
-func seconds(ttl time.Duration) int32 {
-	if ttl > 0 && ttl < time.Second {
-		return 1
+// Del removes one or more keys (missing keys are ignored).
+func (c *Client) Del(_ context.Context, keys ...string) error {
+	for _, k := range keys {
+		if err := c.Delete(k); err != nil {
+			return err
+		}
 	}
-	return int32(ttl.Seconds())
+	return nil
 }
 
-// Delete removes a key (missing keys are not an error).
+// Delete removes key (missing keys are not an error).
 func (c *Client) Delete(key string) error {
 	err := c.mc.Delete(key)
 	if errors.Is(err, gomc.ErrCacheMiss) {
@@ -90,10 +112,41 @@ func (c *Client) Delete(key string) error {
 	return nil
 }
 
-// Touch extends the TTL of a key.
+// Touch extends key's TTL.
 func (c *Client) Touch(key string, ttl time.Duration) error {
-	if err := c.mc.Touch(key, seconds(ttl)); err != nil {
+	exp, err := seconds(ttl)
+	if err != nil {
+		return err
+	}
+	if err := c.mc.Touch(key, exp); err != nil {
 		return fmt.Errorf("memcache: touch %s: %w", key, err)
 	}
 	return nil
+}
+
+// seconds converts ttl to Memcached expiration units:
+//   - negative ttl -> error
+//   - 0 -> 0 (never expires)
+//   - (0, 1s) -> 1 second (avoids truncating to "never expires")
+//   - <= 30 days -> relative seconds
+//   - > 30 days -> absolute Unix timestamp (per Memcached protocol spec)
+func seconds(ttl time.Duration) (int32, error) {
+	if ttl < 0 {
+		return 0, fmt.Errorf("memcache: negative ttl %v", ttl)
+	}
+	if ttl == 0 {
+		return 0, nil
+	}
+	if ttl < time.Second {
+		return 1, nil
+	}
+	secs := int64(ttl / time.Second)
+	if secs <= maxRelativeTTLSeconds {
+		return int32(secs), nil
+	}
+	ts := time.Now().Unix() + secs
+	if ts > math.MaxInt32 {
+		ts = math.MaxInt32
+	}
+	return int32(ts), nil
 }

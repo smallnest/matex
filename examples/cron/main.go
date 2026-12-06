@@ -62,7 +62,7 @@ func (s *cronService) Setup(ctx context.Context, env *verticle.Env) error {
 		return err
 	}
 	s.stats = newJobStats()
-	rc, ok := env.Redis()
+	rc, ok := redis.From(env)
 	s.redis = rc
 	s.sched = cron.New(cron.Config{
 		// nil when redis is not configured: one replica, no election needed.
@@ -188,7 +188,7 @@ func main() {
 	conf := flag.String("conf", "examples/cron/config.yaml", "config file")
 	flag.Parse()
 
-	if err := verticle.Run(context.Background(), &cronService{}, verticle.WithConf(*conf)); err != nil {
+	if err := verticle.Run(context.Background(), &cronService{}, verticle.WithConf(*conf), verticle.With(redis.Module())); err != nil {
 		fmt.Fprintln(os.Stderr, "fatal:", err)
 		os.Exit(1)
 	}

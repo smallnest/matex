@@ -37,21 +37,24 @@ func TestChatStreaming(t *testing.T) {
 	defer srv.Close()
 
 	c := llm.New(llm.WithBaseURL(srv.URL), llm.WithAPIKey("test"), llm.WithModel("demo-model"))
-	ch, err := c.ChatStream(context.Background(), demoRequest())
+	stream, err := c.ChatStream(context.Background(), demoRequest())
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer stream.Close()
 	var text strings.Builder
 	done := false
-	for ev := range ch {
+	for stream.Next() {
+		ev := stream.Event()
 		switch ev.Kind {
 		case llm.EventText:
 			text.WriteString(ev.Text)
 		case llm.EventDone:
 			done = true
-		case llm.EventError:
-			t.Fatalf("stream error: %v", ev.Err)
 		}
+	}
+	if err := stream.Err(); err != nil {
+		t.Fatalf("stream error: %v", err)
 	}
 	if !done {
 		t.Fatal("stream did not finish with EventDone")

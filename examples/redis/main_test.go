@@ -112,9 +112,8 @@ func TestLockReentrant(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := svc.rc.Lock(ctx, key) // same client nests instead of waiting
-	if err != nil {
-		t.Fatalf("reentrant acquire: %v", err)
+	if err := a.Reenter(ctx); err != nil {
+		t.Fatalf("Reenter: %v", err)
 	}
 	if n := a.Held(); n != 2 {
 		t.Fatalf("Held() = %d, want 2", n)
@@ -122,13 +121,13 @@ func TestLockReentrant(t *testing.T) {
 	if err := a.Release(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if n := svc.rc.Cmdable().Exists(ctx, "lock:"+key).Val(); n != 1 {
+	if n := svc.rc.Cmdable().Exists(ctx, "lock:{"+key+"}").Val(); n != 1 {
 		t.Fatal("first release deleted a nested lock")
 	}
-	if err := b.Release(ctx); err != nil {
+	if err := a.Release(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if n := svc.rc.Cmdable().Exists(ctx, "lock:"+key).Val(); n != 0 {
+	if n := svc.rc.Cmdable().Exists(ctx, "lock:{"+key+"}").Val(); n != 0 {
 		t.Fatal("last release left the key behind")
 	}
 }
@@ -186,7 +185,7 @@ func TestLockRenewsLease(t *testing.T) {
 	// outlives it and no outsider may slip in.
 	deadline := time.Now().Add(1500 * time.Millisecond)
 	for time.Now().Before(deadline) {
-		if n := a.Cmdable().Exists(ctx, "lock:"+key).Val(); n != 1 {
+		if n := a.Cmdable().Exists(ctx, "lock:{"+key+"}").Val(); n != 1 {
 			t.Fatal("lock key vanished while the watchdog was renewing")
 		}
 		time.Sleep(50 * time.Millisecond)

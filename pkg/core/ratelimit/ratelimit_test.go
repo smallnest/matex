@@ -262,3 +262,31 @@ func localAllow(t *testing.T, l *Local, key string) {
 		t.Fatalf("Allow(%q) = %v, %v", key, ok, err)
 	}
 }
+
+func TestLocalBoundedMaxKeys(t *testing.T) {
+	l := NewLocalWithLimit(10, 2, 128)
+	for i := range 500 {
+		_, err := l.Allow(context.Background(), string(rune('a'+i%26))+string(rune('0'+i)))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if l.Keys() > 128 {
+		t.Fatalf("Keys() = %d, exceeded bound 128", l.Keys())
+	}
+}
+
+func BenchmarkLocalAllow(b *testing.B) {
+	l := NewLocal(1_000_000, 1_000_000)
+	ctx := b.Context()
+	b.RunParallel(func(pb *testing.PB) {
+		i := 0
+		for pb.Next() {
+			i++
+			ok, err := l.Allow(ctx, string(rune('a'+(i&31))))
+			if err != nil || !ok {
+				b.Fatalf("allow: %v, %v", ok, err)
+			}
+		}
+	})
+}

@@ -293,3 +293,54 @@ func TestOnceGoexitWakesWaitersAndRetries(t *testing.T) {
 		t.Fatalf("retry after Goexit = (%d, %v), want (42, nil)", got, err)
 	}
 }
+
+func TestOnceWaiterRetriesWhenFirstCallerCancels(t *testing.T) {
+	var calls atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	load := Once(func(ctx context.Context) (int, error) {
+		n := calls.Add(1)
+		if n == 1 {
+			close(started)
+			<-release
+			<-ctx.Done()
+			return 0, ctx.Err()
+		}
+		return 77, nil
+	})
+
+	base := WithScope(context.Background())
+	cctx, cancel := context.WithCancel(base)
+	go func() { _, _ = load(cctx) }()
+	<-started
+
+	waiterRes := make(chan int, 1)
+	waiterErr := make(chan error, 1)
+	go func() {
+		v, err := load(base)
+		waiterRes <- v
+		waiterErr <- err
+	}()
+	time.Sleep(5 * time.Millisecond)
+	cancel()
+	close(release)
+
+	if err := <-waiterErr; err != nil {
+		t.Fatalf("waiter with live ctx got err=%v, want retry success", err)
+	}
+	if v := <-waiterRes; v != 77 {
+		t.Fatalf("waiter val=%d, want 77", v)
+	}
+}
+
+func BenchmarkOnceHit(b *testing.B) {
+	load := Once(func(context.Context) (int, error) { return 42, nil })
+	ctx := WithScope(context.Background())
+	_, _ = load(ctx)
+	b.ReportAllocs()
+	for b.Loop() {
+		if v, err := load(ctx); err != nil || v != 42 {
+			b.Fatal(err)
+		}
+	}
+}

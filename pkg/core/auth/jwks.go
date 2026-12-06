@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rsa"
@@ -14,101 +15,120 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	"github.com/smallnest/matex/pkg/core/jsonx"
 )
 
-// errKeySource marks a failure to *reach* the key source (network, HTTP
-// status, unparseable document) as opposed to a token that simply does not
-// verify. The distinction matters: the first is our problem and deserves a
-// 503, the second is the caller's and deserves a 401.
-var errKeySource = errors.New("auth: key source unavailable")
+const (
+	maxJWKSBytes       = 1 << 20 // 1MB
+	unknownKidCooldown = 30 * time.Second
+)
 
-// maxJWKSBytes caps the JWKS response we are willing to read.
-const maxJWKSBytes = 1 << 20 // 1MB
+var (
+	errKeySource  = errors.New("auth: key source unavailable")
+	errUnknownKey = errors.New("auth: unknown key id")
+	defaultClient = &http.Client{Timeout: 10 * time.Second}
+)
 
-// defaultJWKSClient is used when Config.JWKSClient is nil.
-var defaultJWKSClient = &http.Client{Timeout: 10 * time.Second}
+type cachedJWK struct {
+	use string
+	alg string
+	pub any
+}
 
-// keySet fetches and caches a JWKS document.
 type keySet struct {
 	url    string
 	ttl    time.Duration
 	client *http.Client
+	sf     singleflight.Group
 
-	mu      sync.RWMutex
-	keys    map[string]any // kid → public key
-	fetched time.Time
-	gen     uint64 // refresh counter: lets a waiter tell "someone else refreshed"
+	mu         sync.RWMutex
+	keys       map[string]cachedJWK
+	fetchedAt  time.Time
+	lastForced time.Time
 }
 
 func newKeySet(url string, ttl time.Duration, client *http.Client) *keySet {
 	if client == nil {
-		client = defaultJWKSClient
+		client = defaultClient
 	}
 	return &keySet{url: url, ttl: ttl, client: client}
 }
 
-// key returns the public key for (alg, kid). A kid the cache does not know
-// is treated as a possible rotation: the document is refetched once before
-// giving up, so rotation works without waiting out the TTL.
 func (s *keySet) key(ctx context.Context, alg, kid string) (any, error) {
-	keys, err := s.load(ctx, false)
-	if err != nil {
-		return nil, err
-	}
-	if k, ok := lookup(keys, kid); ok {
-		return k, nil
-	}
-	keys, err = s.load(ctx, true)
-	if err != nil {
-		return nil, err
-	}
-	if k, ok := lookup(keys, kid); ok {
-		return k, nil
-	}
-	if kid == "" {
-		return nil, fmt.Errorf("%w: no key for alg %s", errKeySource, alg)
-	}
-	return nil, fmt.Errorf("%w: no key for kid %q", errKeySource, kid)
-}
-
-// load returns the cached key map, refetching when it is stale, when force
-// is set, or when nothing has been fetched yet.
-//
-// Concurrent callers serialize on the write lock and a waiter reuses the
-// result the winner just produced (detected via the refresh counter), so a
-// burst of requests cannot stampede the identity provider — while a
-// genuinely forced refetch, which is how key rotation is picked up, still
-// happens.
-func (s *keySet) load(ctx context.Context, force bool) (map[string]any, error) {
-	s.mu.RLock()
-	keys, fetched, gen := s.keys, s.fetched, s.gen
-	s.mu.RUnlock()
-	if keys != nil && !force && time.Since(fetched) < s.ttl {
-		return keys, nil
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.gen != gen && s.keys != nil {
-		return s.keys, nil // someone refreshed while we waited for the lock
-	}
-	keys, err := s.fetch(ctx)
-	if err != nil {
-		// A briefly unreachable provider should not take every request
-		// down: keep serving the last good key set. Only a verifier that
-		// has never fetched successfully surfaces the error.
-		if s.keys != nil {
-			return s.keys, nil
+	keys, fetchedAt, lastForced := s.snapshot()
+	if keys != nil && time.Since(fetchedAt) < s.ttl {
+		if entry, ok := lookupKey(keys, kid); ok {
+			return matchEntry(entry, alg)
 		}
+		// Avoid DoS: rate-limit forced refetches triggered by unknown kid values.
+		if !lastForced.IsZero() && time.Since(lastForced) < unknownKidCooldown {
+			return nil, errUnknownKey
+		}
+		refreshed, err := s.refresh(ctx, true)
+		if err != nil {
+			return nil, err
+		}
+		if entry, ok := lookupKey(refreshed, kid); ok {
+			return matchEntry(entry, alg)
+		}
+		return nil, errUnknownKey
+	}
+
+	loaded, err := s.refresh(ctx, false)
+	if err != nil {
 		return nil, err
 	}
-	s.keys, s.fetched, s.gen = keys, time.Now(), s.gen+1
-	return keys, nil
+	if entry, ok := lookupKey(loaded, kid); ok {
+		return matchEntry(entry, alg)
+	}
+	return nil, errUnknownKey
 }
 
-// fetch downloads and parses the JWKS document.
-func (s *keySet) fetch(ctx context.Context) (map[string]any, error) {
+func (s *keySet) snapshot() (map[string]cachedJWK, time.Time, time.Time) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.keys, s.fetchedAt, s.lastForced
+}
+
+func (s *keySet) refresh(ctx context.Context, force bool) (map[string]cachedJWK, error) {
+	res, err, _ := s.sf.Do("jwks", func() (any, error) {
+		now := time.Now()
+		s.mu.RLock()
+		keys, fetchedAt, lastForced := s.keys, s.fetchedAt, s.lastForced
+		s.mu.RUnlock()
+
+		if !force && keys != nil && now.Sub(fetchedAt) < s.ttl {
+			return keys, nil
+		}
+		if force && !lastForced.IsZero() && now.Sub(lastForced) < unknownKidCooldown {
+			return keys, nil
+		}
+
+		// Detached from per-request short cancels? Respect caller ctx for timeout,
+		// without holding s.mu across the network round-trip.
+		fresh, err := s.fetch(ctx)
+		if err != nil {
+			return nil, err
+		}
+
+		s.mu.Lock()
+		s.keys = fresh
+		s.fetchedAt = time.Now()
+		if force {
+			s.lastForced = s.fetchedAt
+		}
+		s.mu.Unlock()
+		return fresh, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return res.(map[string]cachedJWK), nil
+}
+
+func (s *keySet) fetch(ctx context.Context) (map[string]cachedJWK, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.url, nil)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", errKeySource, err)
@@ -119,35 +139,37 @@ func (s *keySet) fetch(ctx context.Context) (map[string]any, error) {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("%w: %s returned %d", errKeySource, s.url, resp.StatusCode)
+		return nil, fmt.Errorf("%w: status %d", errKeySource, resp.StatusCode)
 	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxJWKSBytes))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", errKeySource, err)
+	}
+
 	var doc struct {
 		Keys []jwk `json:"keys"`
 	}
-	if err := jsonx.Decode(io.LimitReader(resp.Body, maxJWKSBytes), &doc); err != nil {
-		return nil, fmt.Errorf("%w: decode jwks: %v", errKeySource, err)
+	if err := jsonx.Unmarshal(body, &doc); err != nil {
+		return nil, fmt.Errorf("%w: decode: %v", errKeySource, err)
 	}
-	if len(doc.Keys) == 0 {
-		return nil, fmt.Errorf("%w: jwks has no keys", errKeySource)
-	}
-	keys := make(map[string]any, len(doc.Keys))
+
+	out := make(map[string]cachedJWK, len(doc.Keys))
 	for _, k := range doc.Keys {
-		pub, err := k.publicKey()
-		if err != nil {
-			// One bad key must not poison the whole set.
+		if k.Use != "" && k.Use != "sig" {
 			continue
 		}
-		keys[k.Kid] = pub
+		pub, err := k.publicKey()
+		if err != nil {
+			continue
+		}
+		if _, exists := out[k.Kid]; !exists {
+			out[k.Kid] = cachedJWK{use: k.Use, alg: k.Alg, pub: pub}
+		}
 	}
-	if len(keys) == 0 {
-		return nil, fmt.Errorf("%w: jwks has no usable keys", errKeySource)
-	}
-	return keys, nil
+	return out, nil
 }
 
-// lookup finds a key by kid. A document with exactly one unnamed key is
-// accepted for tokens without a kid (common for small deployments).
-func lookup(keys map[string]any, kid string) (any, bool) {
+func lookupKey(keys map[string]cachedJWK, kid string) (cachedJWK, bool) {
 	if kid != "" {
 		k, ok := keys[kid]
 		return k, ok
@@ -157,88 +179,103 @@ func lookup(keys map[string]any, kid string) (any, bool) {
 			return k, true
 		}
 	}
-	return nil, false
+	k, ok := keys[""]
+	return k, ok
 }
 
-// jwk is one JSON Web Key. Only the fields needed to rebuild an RSA or EC
-// public key are decoded; symmetric (oct) keys are deliberately not
-// trusted from a remote document.
+func matchEntry(entry cachedJWK, alg string) (any, error) {
+	if entry.use != "" && entry.use != "sig" {
+		return nil, errors.New("auth: key not permitted for signing")
+	}
+	if entry.alg != "" && alg != "" && entry.alg != alg {
+		return nil, errors.New("auth: token alg mismatches jwk alg")
+	}
+	return entry.pub, nil
+}
+
 type jwk struct {
 	Kty string `json:"kty"`
 	Kid string `json:"kid"`
 	Use string `json:"use"`
 	Alg string `json:"alg"`
-
-	// RSA
-	N string `json:"n"`
-	E string `json:"e"`
-
-	// EC
+	N   string `json:"n"`
+	E   string `json:"e"`
 	Crv string `json:"crv"`
 	X   string `json:"x"`
 	Y   string `json:"y"`
 }
 
-// publicKey rebuilds the crypto public key from its JWK coordinates.
 func (k jwk) publicKey() (any, error) {
 	switch k.Kty {
 	case "RSA":
-		n, err := decodeB64(k.N)
+		nb, err := decodeB64(k.N)
 		if err != nil {
 			return nil, err
 		}
-		e, err := decodeB64(k.E)
+		eb, err := decodeB64(k.E)
 		if err != nil {
 			return nil, err
 		}
-		exp := new(big.Int).SetBytes(e)
-		if !exp.IsInt64() || exp.Int64() <= 1 {
-			return nil, errors.New("auth: invalid RSA exponent")
+		n := new(big.Int).SetBytes(nb)
+		e := int(new(big.Int).SetBytes(eb).Int64())
+		if n.BitLen() < 2048 || e <= 1 {
+			return nil, errors.New("auth: weak or invalid RSA JWK")
 		}
-		return &rsa.PublicKey{N: new(big.Int).SetBytes(n), E: int(exp.Int64())}, nil
+		return &rsa.PublicKey{N: n, E: e}, nil
+
 	case "EC":
-		curve, err := namedCurve(k.Crv)
+		curve, ecdhCurve, err := namedCurve(k.Crv)
 		if err != nil {
 			return nil, err
 		}
-		x, err := decodeB64(k.X)
+		xb, err := decodeB64(k.X)
 		if err != nil {
 			return nil, err
 		}
-		y, err := decodeB64(k.Y)
+		yb, err := decodeB64(k.Y)
 		if err != nil {
 			return nil, err
 		}
-		// ParseUncompressedPublicKey validates the point is on the curve
-		// (and on the right curve), so an attacker-chosen point never
-		// reaches verification. Handles P-256/P-384/P-521 only.
-		pub, err := ecdsa.ParseUncompressedPublicKey(
-			curve, append([]byte{4}, append(x, y...)...))
-		if err != nil {
-			return nil, fmt.Errorf("auth: EC point is not on the curve: %w", err)
+		coordLen := (curve.Params().BitSize + 7) / 8
+		if len(xb) > coordLen || len(yb) > coordLen {
+			return nil, errors.New("auth: EC coordinate too long")
 		}
-		return pub, nil
+		uncompressed := make([]byte, 1+2*coordLen)
+		uncompressed[0] = 0x04
+		copy(uncompressed[1+coordLen-len(xb):1+coordLen], xb)
+		copy(uncompressed[1+2*coordLen-len(yb):], yb)
+
+		if _, err := ecdhCurve.NewPublicKey(uncompressed); err != nil {
+			return nil, err
+		}
+		return &ecdsa.PublicKey{
+			Curve: curve,
+			X:     new(big.Int).SetBytes(uncompressed[1 : 1+coordLen]),
+			Y:     new(big.Int).SetBytes(uncompressed[1+coordLen:]),
+		}, nil
+
 	default:
-		return nil, fmt.Errorf("auth: unsupported key type %q", k.Kty)
+		return nil, fmt.Errorf("unsupported jwk kty %q", k.Kty)
 	}
 }
 
-func namedCurve(crv string) (elliptic.Curve, error) {
+func namedCurve(crv string) (elliptic.Curve, ecdh.Curve, error) {
 	switch crv {
 	case "P-256":
-		return elliptic.P256(), nil
+		return elliptic.P256(), ecdh.P256(), nil
 	case "P-384":
-		return elliptic.P384(), nil
+		return elliptic.P384(), ecdh.P384(), nil
 	case "P-521":
-		return elliptic.P521(), nil
+		return elliptic.P521(), ecdh.P521(), nil
 	default:
-		return nil, fmt.Errorf("auth: unsupported curve %q", crv)
+		return nil, nil, fmt.Errorf("unsupported EC curve %q", crv)
 	}
 }
 
 func decodeB64(s string) ([]byte, error) {
-	if s == "" {
-		return nil, errors.New("auth: empty jwk field")
+	b, err := base64.RawURLEncoding.DecodeString(s)
+	if err != nil || len(b) == 0 {
+		return nil, errors.New("invalid base64url JWK parameter")
 	}
-	return base64.RawURLEncoding.DecodeString(s)
+	return b, nil
 }

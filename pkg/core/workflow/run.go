@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -227,7 +228,7 @@ func execStep[T any](r *Run, name string, fn func(ctx context.Context) (T, error
 			Kind: KindStep, Idx: idx, Name: name, Key: key,
 			Status: StepPending, Tries: 0, CreatedAt: createdAt,
 		}
-		if err := r.store.Record(r.ctx, r.rec.ID, r.leaseToken, createdAt, e); err != nil {
+		if err := r.record(createdAt, e); err != nil {
 			r.abortErr = err
 			panic(suspendSignal{})
 		}
@@ -245,7 +246,7 @@ func execStep[T any](r *Run, name string, fn func(ctx context.Context) (T, error
 			Kind: KindStep, Idx: idx, Name: name, Key: key,
 			Status: StepPending, Tries: 0, NextTryAt: now, CreatedAt: createdAt,
 		}
-		if err := r.store.Record(r.ctx, r.rec.ID, r.leaseToken, now, e); err != nil {
+		if err := r.record(now, e); err != nil {
 			r.abortErr = err
 			panic(suspendSignal{})
 		}
@@ -260,7 +261,10 @@ func execStep[T any](r *Run, name string, fn func(ctx context.Context) (T, error
 				Status: StepFailed, Tries: attempt, Error: err.Error(),
 				CreatedAt: createdAt, FinishedAt: now,
 			}
-			_ = r.store.Record(r.ctx, r.rec.ID, r.leaseToken, now, failEntry)
+			if rerr := r.record(now, failEntry); rerr != nil {
+				r.abortErr = rerr
+				panic(suspendSignal{})
+			}
 			return zero, &StepFailedError{Name: name, Err: err.Error()}
 		}
 		doneEntry := Entry{
@@ -268,7 +272,7 @@ func execStep[T any](r *Run, name string, fn func(ctx context.Context) (T, error
 			Status: StepDone, Tries: attempt, Output: raw,
 			CreatedAt: createdAt, FinishedAt: now,
 		}
-		if err := r.store.Record(r.ctx, r.rec.ID, r.leaseToken, now, doneEntry); err != nil {
+		if err := r.record(now, doneEntry); err != nil {
 			r.abortErr = err
 			panic(suspendSignal{})
 		}
@@ -282,7 +286,7 @@ func execStep[T any](r *Run, name string, fn func(ctx context.Context) (T, error
 			Status: StepFailed, Tries: attempt, Error: stepErr.Error(),
 			CreatedAt: createdAt, FinishedAt: now,
 		}
-		if err := r.store.Record(r.ctx, r.rec.ID, r.leaseToken, now, failEntry); err != nil {
+		if err := r.record(now, failEntry); err != nil {
 			r.abortErr = err
 			panic(suspendSignal{})
 		}
@@ -297,7 +301,7 @@ func execStep[T any](r *Run, name string, fn func(ctx context.Context) (T, error
 		Status: StepPending, Tries: attempt, Error: stepErr.Error(),
 		WakeAt: nextTry, NextTryAt: nextTry, CreatedAt: createdAt,
 	}
-	if err := r.store.Record(r.ctx, r.rec.ID, r.leaseToken, now, pendEntry); err != nil {
+	if err := r.record(now, pendEntry); err != nil {
 		r.abortErr = err
 		panic(suspendSignal{})
 	}
@@ -314,7 +318,7 @@ func runAttempt[T any](parent context.Context, timeout time.Duration, fn func(co
 
 	defer func() {
 		if p := recover(); p != nil {
-			err = fmt.Errorf("panic: %v", p)
+			err = fmt.Errorf("panic: %v\n%s", p, debug.Stack())
 		}
 	}()
 	val, err = fn(ctx)
@@ -344,7 +348,10 @@ func (r *Run) Sleep(d time.Duration) error {
 			if e.Status != StepDone {
 				e.Status = StepDone
 				e.FinishedAt = now
-				_ = r.store.Record(r.ctx, r.rec.ID, r.leaseToken, now, e)
+				if err := r.record(now, e); err != nil {
+					r.abortErr = err
+					panic(suspendSignal{})
+				}
 				r.upsertLocal(e)
 			}
 			return nil
@@ -369,31 +376,39 @@ func (r *Run) Wait[T any](name string) (T, error) {
 	return execWait[T](r, name)
 }
 
-func execWait[T any](r *Run, name string) (T, error) {
-	var zero T
+func (r *Run) record(now time.Time, e Entry) error {
+	ctx := r.ctx
+	if ctx.Err() != nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+	}
+	return r.store.Record(ctx, r.rec.ID, r.leaseToken, now, e)
+}
+
+func (r *Run) execWaitCore(name, key string) (string, error) {
 	idx := r.cursor
 	r.cursor++
-
-	if r.seenNames[name] {
-		return zero, r.replayFail(fmt.Sprintf("duplicate wait name %q", name))
+	label := "wait"
+	if key == "" {
+		label = "suspend"
+	} else {
+		if r.seenNames[name] {
+			return "", r.replayFail(fmt.Sprintf("duplicate wait name %q", name))
+		}
+		r.seenNames[name] = true
 	}
-	r.seenNames[name] = true
 
-	key := stepTypeKey[T]()
 	if idx < len(r.entries) {
 		e := r.entries[idx]
 		if e.Kind != KindWait || e.Name != name {
-			return zero, r.replayFail(fmt.Sprintf("entry %d was %s %q, got wait %q", idx, e.Kind, e.Name, name))
+			return "", r.replayFail(fmt.Sprintf("entry %d was %s %q, got %s %q", idx, e.Kind, e.Name, label, name))
 		}
 		if e.Status == StepDone {
-			if e.Key != "" && e.Key != key {
-				return zero, r.replayFail(fmt.Sprintf("wait %q type changed (%s vs %s)", name, e.Key, key))
+			if key != "" && e.Key != "" && e.Key != key {
+				return "", r.replayFail(fmt.Sprintf("wait %q type changed (%s vs %s)", name, e.Key, key))
 			}
-			val, err := decodeJSON[T](e.Output)
-			if err != nil {
-				return zero, r.replayFail(fmt.Sprintf("decode wait %q: %v", name, err))
-			}
-			return val, nil
+			return e.Output, nil
 		}
 	}
 
@@ -408,16 +423,30 @@ func execWait[T any](r *Run, name string) (T, error) {
 	if !ok {
 		panic(suspendSignal{status: Waiting, waitName: name})
 	}
+	return raw, nil
+}
 
+func execWait[T any](r *Run, name string) (T, error) {
+	var zero T
+	idx := r.cursor
+	key := stepTypeKey[T]()
+	raw, err := r.execWaitCore(name, key)
+	if err != nil {
+		return zero, err
+	}
 	val, decErr := decodeJSON[T](raw)
 	if decErr != nil {
 		return zero, r.replayFail(fmt.Sprintf("decode wait %q: %v", name, decErr))
 	}
+	now := r.now()
 	doneEntry := Entry{
 		Kind: KindWait, Idx: idx, Name: name, Key: key,
 		Status: StepDone, Output: raw, CreatedAt: now, FinishedAt: now,
 	}
-	_ = r.store.Record(r.ctx, r.rec.ID, r.leaseToken, now, doneEntry)
+	if err := r.record(now, doneEntry); err != nil {
+		r.abortErr = err
+		panic(suspendSignal{})
+	}
 	r.upsertLocal(doneEntry)
 	return val, nil
 }
@@ -425,32 +454,9 @@ func execWait[T any](r *Run, name string) (T, error) {
 // Suspend pauses Handle now, leaving the run Waiting on a positional gate name
 // visible in Info.WaitingOn. Resuming that gate advances past Suspend.
 func (r *Run) Suspend() error {
-	idx := r.cursor
-	r.cursor++
-	name := fmt.Sprintf("suspend:%d", idx)
-
-	if idx < len(r.entries) {
-		e := r.entries[idx]
-		if e.Kind != KindWait || e.Name != name {
-			return r.replayFail(fmt.Sprintf("entry %d was %s %q, got suspend %q", idx, e.Kind, e.Name, name))
-		}
-		if e.Status == StepDone {
-			return nil
-		}
-	}
-
-	now := r.now()
-	_, ok, err := r.store.Wait(r.ctx, r.rec.ID, r.leaseToken, WaitRow{
-		Idx: idx, Name: name, Kind: KindWait,
-	}, now)
-	if err != nil {
-		r.abortErr = err
-		panic(suspendSignal{})
-	}
-	if !ok {
-		panic(suspendSignal{status: Waiting, waitName: name})
-	}
-	return nil
+	name := fmt.Sprintf("suspend:%d", r.cursor)
+	_, err := r.execWaitCore(name, "")
+	return err
 }
 
 func (r *Run) upsertLocal(e Entry) {

@@ -147,3 +147,35 @@ func TestReadJSON(t *testing.T) {
 		t.Fatal("expected error")
 	}
 }
+
+func TestGuardDoesNotOverwriteCommittedResponseOnPanic(t *testing.T) {
+	s := newTestServer(t, Config{Timeout: time.Second})
+	s.HandleRaw("GET /stream-panic", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte("partial"))
+		panic("late boom")
+	})
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/stream-panic", nil))
+	if rec.Code != http.StatusAccepted || rec.Body.String() != "partial" {
+		t.Fatalf("code=%d body=%q, want 202 partial", rec.Code, rec.Body.String())
+	}
+}
+
+func BenchmarkServerHandle(b *testing.B) {
+	s := New(Config{Timeout: time.Second})
+	s.Handle("GET", "/ping", func(context.Context, *http.Request) (any, error) {
+		return map[string]string{"ok": "1"}, nil
+	})
+	h := s.Handler()
+	req := httptest.NewRequest(http.MethodGet, "/ping", nil)
+	b.ResetTimer()
+	b.ReportAllocs()
+	for b.Loop() {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			b.Fatalf("code = %d", rec.Code)
+		}
+	}
+}

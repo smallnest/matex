@@ -1,38 +1,35 @@
 package validate
 
 import (
+	"encoding"
 	"net/http"
-	"net/url"
 	"reflect"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 )
 
 const maxQuerySliceIndex = 128
 
-// Query binds URL query parameters into a new T and validates it. A field
-// takes its value from the `query` tag, or the json tag when untagged.
-//
-// A query string is all text, so "1" fills an int field and "true" a bool. A
-// repeated key fills a slice ("tag=a&tag=b"), and dotted or indexed keys fill
-// nested fields ("author.name=Ann", "items[0].name=x", "tags[]=a"). An
-// omitted field is skipped like absent JSON input, except a field with an
-// implicit rule such as Required, which is still checked; a missing or empty
-// parameter counts as omitted (except on Sometimes[T], where sending the key
-// marks Present = true).
-//
-// Text that does not parse is a 422 type error, such as "The age field must
-// be an integer."
+// Query binds URL query parameters into a new T and validates it.
 func Query[T any](r *http.Request) (*T, error) {
-	if t := reflect.TypeFor[T](); t.Kind() != reflect.Struct {
+	t := reflect.TypeFor[T]()
+	if t.Kind() != reflect.Struct {
 		panic("validate: Query requires a struct type, not " + t.String())
 	}
 	out := new(T)
 	form := reflect.ValueOf(out).Elem()
+	plan := planFor(t)
 	req := &request{present: map[string]bool{}, invalid: map[string]string{}}
+
 	vals := r.URL.Query()
-	for _, key := range sortedKeys(vals) {
+	keys := make([]string, 0, len(vals))
+	for k := range vals {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+
+	for _, key := range keys {
 		values := vals[key]
 		if len(values) == 0 {
 			continue
@@ -41,41 +38,65 @@ func Query[T any](r *http.Request) (*T, error) {
 		if len(segs) == 0 {
 			continue
 		}
-		fv, names, ok := findPath(form, segs)
+		leafMeta, leafType, hasPtr, hasIdx, ok := inspectQueryPath(plan, segs)
 		if !ok {
 			continue
 		}
-		for i := 1; i < len(names); i++ {
-			req.present[joinMany(names[:i])] = true
+		isSom := leafMeta != nil && leafMeta.isSometimes
+		isSlice := derefType(leafType).Kind() == reflect.Slice
+		// Empty non-Sometimes parameters skip scalar leaves and unindexed pointer structs
+		// so "?owner.name=" does not allocate *Owner; explicit slice indices ("items[1].name=")
+		// still allocate the element so its required fields validate.
+		if !isSom && (!hasIdx || hasPtr) {
+			if (!isSlice && values[0] == "") || (isSlice && len(values) == 1 && values[0] == "") {
+				continue
+			}
 		}
-		path := joinMany(names)
+
+		fv, names, ok := allocQueryPath(form, segs, req)
+		if !ok {
+			if path := strings.Join(segs, "."); path != "" && req.sliceElems >= maxTotalSliceElems {
+				req.invalid[path] = renderMessage(messages["invalid"], path, nil)
+			}
+			continue
+		}
+		for i := 1; i < len(names); i++ {
+			req.present[strings.Join(names[:i], ".")] = true
+		}
+		path := strings.Join(names, ".")
+		if !isSom {
+			if (!isSlice && values[0] == "") || (isSlice && len(values) == 1 && values[0] == "") {
+				continue
+			}
+		}
 		if isSometimes(fv.Type()) {
 			fv.FieldByName("Present").SetBool(true)
 			req.present[path] = true
 			if values[0] == "" && !appendSlice && fv.FieldByName("Value").Kind() != reflect.Slice {
 				continue
 			}
-			if !setFromText(fv.FieldByName("Value"), values) {
+			if !setFromText(fv.FieldByName("Value"), values, req) {
 				req.invalid[path] = renderMessage(kindMessage(fv.Type()), path, nil)
 			}
 			continue
 		}
-		isSlice := fv.Kind() == reflect.Slice || (fv.Kind() == reflect.Pointer && fv.Type().Elem().Kind() == reflect.Slice)
-		if !isSlice && values[0] == "" {
-			continue
-		}
-		if isSlice && len(values) == 1 && values[0] == "" {
-			continue
-		}
-		if !setFromText(fv, values) {
+		if !setFromText(fv, values, req) {
 			req.invalid[path] = renderMessage(kindMessage(fv.Type()), path, nil)
 			continue
 		}
 		req.present[path] = true
 	}
+
 	normalizeStrings(form)
-	if _, ok := any(out).(rulesProvider); !ok {
-		return out, nil
+	if !plan.hasTreeRules {
+		if len(req.invalid) == 0 {
+			return out, nil
+		}
+		e := &Error{}
+		for _, path := range sortedNames(req.invalid) {
+			e.add(path, []string{req.invalid[path]})
+		}
+		return nil, e
 	}
 	if err := checkForm(r.Context(), out, req); err != nil {
 		return nil, err
@@ -83,19 +104,6 @@ func Query[T any](r *http.Request) (*T, error) {
 	return out, nil
 }
 
-func sortedKeys(v url.Values) []string {
-	keys := make([]string, 0, len(v))
-	for k := range v {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	return keys
-}
-
-// splitQueryKey parses dotted and bracketed query keys:
-// "items[0].name" -> ["items", "0", "name"], false
-// "owner[id]" -> ["owner", "id"], false
-// "tags[]" -> ["tags"], true
 func splitQueryKey(key string) ([]string, bool) {
 	var segs []string
 	var appendSlice bool
@@ -133,28 +141,79 @@ func splitQueryKey(key string) ([]string, bool) {
 	return segs, appendSlice
 }
 
-func findPath(v reflect.Value, segs []string) (reflect.Value, []string, bool) {
+func inspectQueryPath(plan *typePlan, segs []string) (*fieldMeta, reflect.Type, bool, bool, bool) {
+	var (
+		m      *fieldMeta
+		hasPtr bool
+		hasIdx bool
+	)
+	t := plan.typ
+	for _, seg := range segs {
+		for t.Kind() == reflect.Pointer {
+			hasPtr = true
+			t = t.Elem()
+		}
+		switch t.Kind() {
+		case reflect.Struct:
+			if isSometimes(t) {
+				vf, _ := t.FieldByName("Value")
+				t = vf.Type
+				for t.Kind() == reflect.Pointer {
+					hasPtr = true
+					t = t.Elem()
+				}
+			}
+			m = planFor(t).byQuery[seg]
+			if m == nil {
+				return nil, nil, false, false, false
+			}
+			t = m.typ
+		case reflect.Slice:
+			hasIdx = true
+			n, err := strconv.Atoi(seg)
+			if err != nil || n < 0 || n > maxQuerySliceIndex {
+				return nil, nil, false, false, false
+			}
+			m = nil
+			t = t.Elem()
+		default:
+			return nil, nil, false, false, false
+		}
+	}
+	return m, t, hasPtr, hasIdx, true
+}
+
+func allocQueryPath(v reflect.Value, segs []string, req *request) (reflect.Value, []string, bool) {
 	var names []string
 	for _, seg := range segs {
-		v = indirect(v)
-		if !v.IsValid() {
-			return reflect.Value{}, nil, false
-		}
+		v = ensurePtr(v)
 		switch v.Kind() {
 		case reflect.Struct:
-			fv, name, ok := fieldByName(v, seg)
-			if !ok {
+			if isSometimes(v.Type()) {
+				v.FieldByName("Present").SetBool(true)
+				v = ensurePtr(v.FieldByName("Value"))
+			}
+			m := planFor(v.Type()).byQuery[seg]
+			if m == nil {
 				return reflect.Value{}, nil, false
 			}
-			names = append(names, name)
-			v = fv
+			names = append(names, m.name)
+			v = v.FieldByIndex(m.index)
 		case reflect.Slice:
 			n, err := strconv.Atoi(seg)
 			if err != nil || n < 0 || n > maxQuerySliceIndex {
 				return reflect.Value{}, nil, false
 			}
-			for v.Len() <= n {
-				v.Set(reflect.Append(v, reflect.Zero(v.Type().Elem())))
+			if v.Len() <= n {
+				add := n + 1 - v.Len()
+				if req.sliceElems+add > maxTotalSliceElems {
+					req.sliceElems = maxTotalSliceElems
+					return reflect.Value{}, nil, false
+				}
+				req.sliceElems += add
+				for v.Len() <= n {
+					v.Set(reflect.Append(v, reflect.Zero(v.Type().Elem())))
+				}
 			}
 			names = append(names, strconv.Itoa(n))
 			v = v.Index(n)
@@ -165,47 +224,23 @@ func findPath(v reflect.Value, segs []string) (reflect.Value, []string, bool) {
 	return v, names, true
 }
 
-func indirect(v reflect.Value) reflect.Value {
-	for v.IsValid() && v.Kind() == reflect.Pointer {
-		if v.IsNil() {
-			if !v.CanSet() {
-				return reflect.Value{}
-			}
-			v.Set(reflect.New(v.Type().Elem()))
-		}
-		v = v.Elem()
-	}
-	return v
-}
-
-func fieldByName(v reflect.Value, name string) (reflect.Value, string, bool) {
-	for _, m := range allFieldsOf(v.Type()) {
-		sf := v.Type().FieldByIndex(m.index)
-		query, _, _ := strings.Cut(sf.Tag.Get("query"), ",")
-		if m.name == name || sf.Name == name || query != "" && query == name {
-			jsonName, _, _ := strings.Cut(sf.Tag.Get("json"), ",")
-			if jsonName == "" || jsonName == "-" {
-				jsonName = sf.Name
-			}
-			return v.FieldByIndex(m.index), jsonName, true
-		}
-	}
-	return reflect.Value{}, "", false
-}
-
-func setFromText(fv reflect.Value, values []string) bool {
+func setFromText(fv reflect.Value, values []string, req *request) bool {
 	if fv.Kind() == reflect.Pointer {
 		if fv.IsNil() {
 			fv.Set(reflect.New(fv.Type().Elem()))
 		}
-		return setFromText(fv.Elem(), values)
+		return setFromText(fv.Elem(), values, req)
 	}
 	if fv.Kind() == reflect.Slice {
 		for _, s := range values {
-			elem := reflect.New(fv.Type().Elem()).Elem()
-			if !setOne(elem, s) || fv.Len() >= maxQuerySliceIndex+1 {
+			if req.sliceElems+1 > maxTotalSliceElems || fv.Len() >= maxQuerySliceIndex+1 {
 				return false
 			}
+			elem := reflect.New(fv.Type().Elem()).Elem()
+			if !setOne(elem, s) {
+				return false
+			}
+			req.sliceElems++
 			fv.Set(reflect.Append(fv, elem))
 		}
 		return true
@@ -214,6 +249,11 @@ func setFromText(fv reflect.Value, values []string) bool {
 }
 
 func setOne(fv reflect.Value, s string) bool {
+	if fv.CanAddr() {
+		if tu, ok := fv.Addr().Interface().(encoding.TextUnmarshaler); ok {
+			return tu.UnmarshalText([]byte(s)) == nil
+		}
+	}
 	switch fv.Kind() {
 	case reflect.String:
 		fv.SetString(s)
@@ -248,12 +288,4 @@ func setOne(fv reflect.Value, s string) bool {
 		return false
 	}
 	return true
-}
-
-func joinMany(parts []string) string {
-	out := ""
-	for _, p := range parts {
-		out = join(out, p)
-	}
-	return out
 }

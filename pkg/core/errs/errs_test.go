@@ -96,3 +96,25 @@ func TestUnprocessable(t *testing.T) {
 		t.Fatal("WithDetails(nil, ...) did not return nil")
 	}
 }
+
+type fakeHTTPError int
+
+func (f fakeHTTPError) Error() string   { return fmt.Sprintf("http %d", f) }
+func (f fakeHTTPError) HTTPStatus() int { return int(f) }
+
+func TestWithDetailsClonesAndClassificationHelpers(t *testing.T) {
+	sentinel := NotFound(40401, "missing")
+	with := WithDetails(sentinel, "x")
+	if sentinel.Details != nil || with == sentinel {
+		t.Fatal("WithDetails mutated original sentinel Error")
+	}
+	if IsServerError(fakeHTTPError(404)) || !IsServerError(fakeHTTPError(502)) {
+		t.Fatal("IsServerError misclassified HTTPStatusCoder")
+	}
+	if IsRetryable(NotFound(40400, "x")) || IsRetryable(fakeHTTPError(400)) {
+		t.Fatal("4xx client errors should not be retryable")
+	}
+	if !IsRetryable(RateLimited(42900, "slow")) || !IsRetryable(fakeHTTPError(503)) || !IsRetryable(errors.New("eof")) {
+		t.Fatal("expected transient/5xx/429 errors to be retryable")
+	}
+}

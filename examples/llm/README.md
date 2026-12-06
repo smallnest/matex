@@ -38,9 +38,13 @@ resp, err := c.Chat(ctx, llm.Request{Messages: []llm.Message{{Role: "user", Cont
 // resp.Content / resp.ToolCalls / resp.FinishReason / resp.Usage
 
 // 流式：统一事件
-ch, err := c.ChatStream(ctx, req)
-defer llm.StopStream(ch) // 提前退出也能释放连接与 goroutine
-for ev := range ch { /* EventText / EventToolCall / EventUsage / EventDone / EventError */ }
+stream, err := c.ChatStream(ctx, req)
+if err != nil { return err }
+defer stream.Close() // 提前退出也能释放连接
+for stream.Next() {
+	ev := stream.Event() /* EventText / EventToolCall / EventUsage / EventDone */
+}
+if err := stream.Err(); err != nil { return err }
 ```
 
 超时语义：`WithTimeout`（默认 60s）约束整次非流式调用；流式调用只用它约束
@@ -107,7 +111,7 @@ out, err := jc.Decide(ctx, llm.DecideRequest{
   （tool_result 并入 user 消息）。
 - **Gemini**：role 为 `user`/`model`；`functionResponse` 需要函数名，自动从
   之前的 assistant 调用按 `ToolCallID` 解析，兜底取 `Message.Name`。
-- **中断**：`StopStream(ch)` 排空并结束流；不消费的流不会永久占用连接。
+- **中断**：`stream.Close()` 立即关闭响应体，无额外 goroutine 泄漏。
 - **错误**：统一映射到 `errs`（400→Invalid、401→Unauthorized、429→RateLimited、
   5xx→Unavailable、超时→Timeout），上游错误体节选进消息。
 

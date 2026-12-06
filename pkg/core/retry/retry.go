@@ -14,10 +14,11 @@ package retry
 
 import (
 	"context"
-	"errors"
 	"math"
-	"math/rand"
+	"math/rand/v2"
 	"time"
+
+	"github.com/smallnest/matex/pkg/core/errs"
 )
 
 // Config configures a retry loop. Zero values take the documented defaults.
@@ -40,6 +41,9 @@ type Config struct {
 	Retryable func(error) bool
 	// OnRetry is called before each retry, for logs and metrics.
 	OnRetry func(attempt int, err error, delay time.Duration)
+	// DelayOverride, when set, overrides the exponential backoff delay when it
+	// returns (d, true); the result is still capped by MaxDelay.
+	DelayOverride func(error) (time.Duration, bool)
 
 	// after is the sleep primitive, overridable in tests.
 	after func(time.Duration) <-chan time.Time
@@ -52,11 +56,11 @@ func (c Config) withDefaults() Config {
 	if c.BaseDelay <= 0 {
 		c.BaseDelay = 100 * time.Millisecond
 	}
-	if c.Multiplier < 1 {
+	if !(c.Multiplier >= 1) {
 		c.Multiplier = 2
 	}
 	if c.MaxDelay <= 0 {
-		c.MaxDelay = 5 * time.Second
+		c.MaxDelay = max(5*time.Second, c.BaseDelay)
 	}
 	if c.Retryable == nil {
 		c.Retryable = defaultRetryable
@@ -67,10 +71,10 @@ func (c Config) withDefaults() Config {
 	return c
 }
 
-// defaultRetryable retries everything except a context that is already
-// done: sleeping and trying again cannot help once the deadline has passed.
+// defaultRetryable retries transient failures and 5xx/429/408 errors, skipping
+// context cancellations/deadlines and permanent 4xx client errors.
 func defaultRetryable(err error) bool {
-	return !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
+	return errs.IsRetryable(err)
 }
 
 // Do runs fn until it succeeds, the attempts run out, the error stops being
@@ -109,6 +113,17 @@ func DoValue[T any](ctx context.Context, cfg Config, fn func(context.Context) (T
 		}
 
 		delay := cfg.delay(attempt)
+		if cfg.DelayOverride != nil {
+			if ov, ok := cfg.DelayOverride(lastErr); ok {
+				if ov < 0 {
+					ov = 0
+				}
+				if ov > cfg.MaxDelay {
+					ov = cfg.MaxDelay
+				}
+				delay = ov
+			}
+		}
 		if cfg.OnRetry != nil {
 			cfg.OnRetry(attempt, lastErr, delay)
 		}

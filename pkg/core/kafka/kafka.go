@@ -1,12 +1,14 @@
-// Package kafka wraps franz-go with a producer (sync/async) and an
-// at-least-once consumer loop. Business code uses this package instead
-// of importing franz-go directly (depguard enforces the choke point).
+// Package kafka wraps franz-go with a producer (sync/async) and an at-least-once
+// consumer loop. Business code uses this package instead of importing franz-go
+// directly (depguard enforces the choke point).
 package kafka
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime/debug"
+	"strings"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kgo"
@@ -16,8 +18,7 @@ import (
 )
 
 // Config configures clients. Leave Brokers empty to disable kafka.
-// Brokers accepts a comma-separated string (from env expansion) or a
-// YAML list.
+// Brokers accepts a comma-separated string (from env expansion) or a YAML list.
 type Config struct {
 	Brokers  []string `json:"brokers" optional:""`
 	ClientID string   `json:"client_id" default:"matex"`
@@ -27,22 +28,24 @@ type Config struct {
 }
 
 // Producer sends records. Create one per service and reuse it.
-type Producer struct {
-	cl *kgo.Client
-}
+type Producer struct{ cl *kgo.Client }
 
 // NewProducer creates a producer with durable defaults (acks=all).
 func NewProducer(cfg Config) (*Producer, error) {
 	if len(cfg.Brokers) == 0 {
-		return nil, fmt.Errorf("kafka: brokers are required")
+		return nil, errors.New("kafka: brokers is required")
+	}
+	cid := cfg.ClientID
+	if cid == "" {
+		cid = "matex"
 	}
 	cl, err := kgo.NewClient(
 		kgo.SeedBrokers(cfg.Brokers...),
-		kgo.ClientID(cfg.ClientID),
+		kgo.ClientID(cid),
 		kgo.RequiredAcks(kgo.AllISRAcks()),
 	)
 	if err != nil {
-		return nil, fmt.Errorf("kafka: new producer: %w", err)
+		return nil, fmt.Errorf("kafka: client: %w", err)
 	}
 	return &Producer{cl: cl}, nil
 }
@@ -52,31 +55,40 @@ func (p *Producer) Close() { p.cl.Close() }
 
 // SendSync blocks until the record is acknowledged.
 func (p *Producer) SendSync(ctx context.Context, topic string, key, value []byte) error {
-	err := p.cl.ProduceSync(ctx, &kgo.Record{Topic: topic, Key: key, Value: value}).FirstErr()
-	if err != nil {
-		return fmt.Errorf("kafka: produce %s: %w", topic, err)
+	rec := p.newRecord(ctx, topic, key, value)
+	if err := p.cl.ProduceSync(ctx, rec).FirstErr(); err != nil {
+		return fmt.Errorf("kafka: send %s: %w", topic, err)
 	}
 	return nil
 }
 
-// Send is fire-and-forget: failures are logged, never surfaced to the
-// caller. Use SendSync when loss is unacceptable.
+// Send is fire-and-forget: failures are logged, never surfaced to the caller.
+// Use SendSync when loss is unacceptable.
 func (p *Producer) Send(ctx context.Context, topic string, key, value []byte) {
-	p.cl.Produce(ctx, &kgo.Record{Topic: topic, Key: key, Value: value},
-		func(_ *kgo.Record, err error) {
-			if err != nil {
-				obs.Error(ctx, "kafka: produce failed", "topic", topic, "err", err)
-			}
-		})
+	rec := p.newRecord(ctx, topic, key, value)
+	bgCtx := context.WithoutCancel(ctx)
+	p.cl.Produce(bgCtx, rec, func(_ *kgo.Record, err error) {
+		if err != nil {
+			obs.Error(bgCtx, "kafka async produce failed", "topic", topic, "err", err)
+		}
+	})
 }
 
 // SendJSON marshals v and sends it synchronously.
 func (p *Producer) SendJSON(ctx context.Context, topic string, key string, v any) error {
 	b, err := jsonx.Marshal(v)
 	if err != nil {
-		return fmt.Errorf("kafka: marshal %s: %w", topic, err)
+		return fmt.Errorf("kafka: marshal: %w", err)
 	}
 	return p.SendSync(ctx, topic, []byte(key), b)
+}
+
+func (p *Producer) newRecord(ctx context.Context, topic string, key, value []byte) *kgo.Record {
+	rec := &kgo.Record{Topic: topic, Key: key, Value: value}
+	if obs.TracingEnabled() || obs.SpanTraceID(ctx) != "" {
+		obs.Inject(ctx, headerCarrier{h: &rec.Headers})
+	}
+	return rec
 }
 
 // Message is the normalized record handed to consumers.
@@ -89,28 +101,29 @@ type Message struct {
 	Time      time.Time
 }
 
-// Handler processes one message. Return an error to log-and-continue:
-// records are committed after the handler returns regardless (at-least
-// -once); retry semantics belong to the handler.
+// Handler processes one message. Return an error to log-and-continue: records
+// are committed after the handler returns regardless (at-least-once); retry
+// semantics belong to the handler.
 //
 // RunConsumerDLQ intercepts the error instead: the message goes to the dead
 // letter queue before the batch is committed.
 type Handler func(ctx context.Context, m *Message) error
 
-// handle runs the handler, converting a panic into an error: a bug in one
-// message must not take the consumer (and every group member) down.
 func handle(ctx context.Context, h Handler, m *Message) (err error) {
 	defer func() {
-		if p := recover(); p != nil {
-			err = fmt.Errorf("panic: %v\n%s", p, debug.Stack())
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panic: %v", r)
+			obs.Error(ctx, "kafka handler panicked",
+				"topic", m.Topic, "partition", m.Partition, "offset", m.Offset,
+				"panic", r, "stack", string(debug.Stack()))
 		}
 	}()
 	return h(ctx, m)
 }
 
 // RunConsumer consumes group/topics until ctx is cancelled. It commits
-// synchronously after each poll batch (commits survive shutdown by
-// using a detached context).
+// synchronously after each poll batch (commits survive shutdown by using a
+// detached context).
 //
 // A handler error is logged and the record is still committed: a poison
 // message must not wedge its partition. Use RunConsumerDLQ to keep such
@@ -132,26 +145,27 @@ type DLQRecord struct {
 }
 
 // RunConsumerDLQ is RunConsumer with a dead letter queue: when the handler
-// fails, the message is published to cfg.DLQTopic through dlq — with its
-// key, value and source coordinates — and only then is the batch
-// committed. An empty DLQTopic degrades to RunConsumer's log-and-continue;
-// dlq is then ignored and may be nil.
+// fails, the message is published to cfg.DLQTopic through dlq — with its key,
+// value and source coordinates — and only then is the batch committed.
+// An empty DLQTopic degrades to RunConsumer's log-and-continue; dlq is then
+// ignored and may be nil.
 //
-// If publishing to the DLQ itself fails, the message is logged and the
-// batch is still committed: blocking the partition forever on a broken DLQ
-// is worse than losing one record that was already logged.
+// If publishing to the DLQ itself fails, the message is logged and the batch
+// is still committed: blocking the partition forever on a broken DLQ is worse
+// than losing one record that was already logged.
 func RunConsumerDLQ(ctx context.Context, cfg Config, group string, topics []string, h Handler, dlq *Producer) error {
 	var deadLetter func(context.Context, *Message, error)
-	if cfg.DLQTopic != "" && dlq != nil {
-		deadLetter = func(c context.Context, m *Message, err error) {
-			deadLetterMessage(c, dlq, cfg.DLQTopic, m, err)
+	if cfg.DLQTopic != "" {
+		if dlq == nil {
+			return errors.New("kafka: dlq producer is required when dlq_topic is set")
+		}
+		deadLetter = func(ctx context.Context, m *Message, cause error) {
+			deadLetterMessage(ctx, dlq, cfg.DLQTopic, m, cause)
 		}
 	}
 	return consume(ctx, cfg, group, topics, h, deadLetter)
 }
 
-// deadLetterMessage publishes m to topic. It keeps the original key, so a
-// DLQ consumer preserving the partition order sees the same sequence.
 func deadLetterMessage(ctx context.Context, dlq *Producer, topic string, m *Message, cause error) {
 	rec := DLQRecord{
 		SourceTopic:     m.Topic,
@@ -162,51 +176,84 @@ func deadLetterMessage(ctx context.Context, dlq *Producer, topic string, m *Mess
 		Value:           m.Value,
 		Error:           cause.Error(),
 	}
-	b, err := jsonx.Marshal(rec)
+	payload, err := jsonx.Marshal(rec)
 	if err != nil {
-		obs.Error(ctx, "kafka: marshal dead letter", "topic", m.Topic, "offset", m.Offset, "err", err)
+		obs.Error(ctx, "kafka dlq marshal failed", "dlq_topic", topic, "topic", m.Topic, "offset", m.Offset, "err", err)
 		return
 	}
-	if err := dlq.SendSync(ctx, topic, m.Key, b); err != nil {
-		obs.Error(ctx, "kafka: dead letter publish failed; record is dropped",
-			"topic", m.Topic, "offset", m.Offset, "dlq", topic, "err", err)
-		return
+	dlqCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := dlq.SendSync(dlqCtx, topic, m.Key, payload); err != nil {
+		obs.Error(ctx, "kafka dlq send failed", "dlq_topic", topic, "topic", m.Topic, "offset", m.Offset, "err", err)
 	}
-	obs.Warn(ctx, "kafka: message moved to the dead letter queue",
-		"dlq", topic, "topic", m.Topic, "partition", m.Partition, "offset", m.Offset)
 }
 
-// consume is the shared loop. deadLetter, when set, is called with every
-// handler error before the batch is committed.
 func consume(ctx context.Context, cfg Config, group string, topics []string, h Handler, deadLetter func(context.Context, *Message, error)) error {
-	if len(cfg.Brokers) == 0 {
-		return fmt.Errorf("kafka: brokers are required")
+	if len(cfg.Brokers) == 0 || group == "" || len(topics) == 0 {
+		return errors.New("kafka: brokers, group, and topics are required")
 	}
-	if group == "" {
-		return fmt.Errorf("kafka: consumer group is required")
+	if h == nil {
+		return errors.New("kafka: handler is required")
+	}
+	cid := cfg.ClientID
+	if cid == "" {
+		cid = "matex"
 	}
 	cl, err := kgo.NewClient(
 		kgo.SeedBrokers(cfg.Brokers...),
-		kgo.ClientID(cfg.ClientID),
+		kgo.ClientID(cid),
 		kgo.ConsumerGroup(group),
 		kgo.ConsumeTopics(topics...),
 		kgo.DisableAutoCommit(),
-		kgo.ConsumeResetOffset(kgo.NewOffset().AtStart()),
 	)
 	if err != nil {
-		return fmt.Errorf("kafka: new consumer: %w", err)
+		return fmt.Errorf("kafka: consumer: %w", err)
 	}
 	defer cl.Close()
 
-	const maxPoll = 100
-	for ctx.Err() == nil {
-		fetch := cl.PollRecords(ctx, maxPoll)
-		records := fetch.Records()
-		for _, e := range fetch.Errors() {
-			obs.Warn(ctx, "kafka: fetch error", "topic", e.Topic, "err", e.Err)
+	for {
+		if ctx.Err() != nil {
+			return nil
 		}
+		fetches := cl.PollFetches(ctx)
+		if ctx.Err() != nil {
+			return nil
+		}
+		var records []*kgo.Record
+		fetches.EachRecord(func(r *kgo.Record) {
+			records = append(records, r)
+		})
+		fetchErrs := fetches.Errors()
+		if len(records) == 0 && len(fetchErrs) > 0 {
+			for _, fe := range fetchErrs {
+				if errors.Is(fe.Err, kgo.ErrClientClosed) {
+					return fe.Err
+				}
+				obs.Error(ctx, "kafka fetch error", "topic", fe.Topic, "partition", fe.Partition, "err", fe.Err)
+			}
+			timer := time.NewTimer(200 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil
+			case <-timer.C:
+			}
+			continue
+		}
+		for _, fe := range fetchErrs {
+			obs.Error(ctx, "kafka fetch error", "topic", fe.Topic, "partition", fe.Partition, "err", fe.Err)
+		}
+
+		processed := records[:0]
 		for _, r := range records {
-			m := &Message{
+			if ctx.Err() != nil {
+				break
+			}
+			msgCtx := ctx
+			if len(r.Headers) > 0 || obs.TracingEnabled() {
+				msgCtx = obs.Extract(ctx, headerCarrier{h: &r.Headers})
+			}
+			msg := &Message{
 				Topic:     r.Topic,
 				Partition: r.Partition,
 				Offset:    r.Offset,
@@ -214,24 +261,52 @@ func consume(ctx context.Context, cfg Config, group string, topics []string, h H
 				Value:     r.Value,
 				Time:      r.Timestamp,
 			}
-			if err := handle(ctx, h, m); err != nil {
-				obs.Error(ctx, "kafka: handle failed",
-					"topic", r.Topic, "partition", r.Partition, "offset", r.Offset, "err", err)
+			if err := handle(msgCtx, h, msg); err != nil {
+				obs.Error(msgCtx, "kafka message failed", "topic", r.Topic, "offset", r.Offset, "err", err)
 				if deadLetter != nil {
-					deadLetter(ctx, m, err)
+					deadLetter(msgCtx, msg, err)
 				}
 			}
+			processed = append(processed, r)
 		}
-		if len(records) > 0 {
-			// Commit even while shutting down: otherwise the batch is
-			// redelivered to the next member.
-			commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-			err := cl.CommitRecords(commitCtx, records...)
-			cancel()
-			if err != nil {
-				obs.Error(ctx, "kafka: commit failed", "err", err)
+
+		if len(processed) > 0 {
+			commitCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			if err := cl.CommitRecords(commitCtx, processed...); err != nil && !errors.Is(err, kgo.ErrClientClosed) {
+				obs.Error(ctx, "kafka commit failed", "count", len(processed), "err", err)
 			}
+			cancel()
 		}
 	}
-	return nil
+}
+
+type headerCarrier struct {
+	h *[]kgo.RecordHeader
+}
+
+func (c headerCarrier) Get(key string) string {
+	for _, hdr := range *c.h {
+		if strings.EqualFold(hdr.Key, key) {
+			return string(hdr.Value)
+		}
+	}
+	return ""
+}
+
+func (c headerCarrier) Set(key, val string) {
+	for i, hdr := range *c.h {
+		if strings.EqualFold(hdr.Key, key) {
+			(*c.h)[i].Value = []byte(val)
+			return
+		}
+	}
+	*c.h = append(*c.h, kgo.RecordHeader{Key: key, Value: []byte(val)})
+}
+
+func (c headerCarrier) Keys() []string {
+	keys := make([]string, len(*c.h))
+	for i, hdr := range *c.h {
+		keys[i] = hdr.Key
+	}
+	return keys
 }

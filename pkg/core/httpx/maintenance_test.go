@@ -138,7 +138,7 @@ func TestRequestCarriesAOnceScope(t *testing.T) {
 func TestMaintenance(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "down")
 	s := newTestServer(t, Config{Timeout: time.Second})
-	s.UseOuter(Maintenance(MaintenanceConfig{File: marker, Secret: "s3cret", RetryAfter: 30}))
+	s.UseOuter(Maintenance(MaintenanceConfig{File: marker, Secret: "s3cret", RetryAfter: 30, StatTTL: -1}))
 	s.Handle("GET", "/api/v1/x", func(context.Context, *http.Request) (any, error) { return "ok", nil })
 
 	get := func(path string, header map[string]string) *httptest.ResponseRecorder {

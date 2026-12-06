@@ -22,7 +22,7 @@ package audit
 
 import (
 	"context"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/smallnest/matex/pkg/core/obs"
@@ -59,44 +59,44 @@ type Event struct {
 
 // Sink persists audit events. It is called synchronously from Record.
 type Sink interface {
-	Write(ctx context.Context, e Event)
+	Write(ctx context.Context, e Event) error
 }
 
-var (
-	mu   sync.RWMutex
-	sink Sink = logSink{}
-)
+type sinkHolder struct {
+	s Sink
+}
+
+var currentSink atomic.Pointer[sinkHolder]
+
+func init() {
+	currentSink.Store(&sinkHolder{s: logSink{}})
+}
 
 // SetSink replaces the destination for audit events. Passing nil restores the
 // default structured-log sink.
 func SetSink(s Sink) {
-	mu.Lock()
-	defer mu.Unlock()
 	if s == nil {
 		s = logSink{}
 	}
-	sink = s
+	currentSink.Store(&sinkHolder{s: s})
 }
 
-// Record stamps e and writes it to the sink.
-func Record(ctx context.Context, e Event) {
+// Record stamps e and writes it to the sink, returning any sink error.
+func Record(ctx context.Context, e Event) error {
 	if e.At.IsZero() {
 		e.At = time.Now()
 	}
 	if e.TraceID == "" {
 		e.TraceID = obs.TraceID(ctx)
 	}
-	mu.RLock()
-	s := sink
-	mu.RUnlock()
-	s.Write(ctx, e)
+	return currentSink.Load().s.Write(ctx, e)
 }
 
 // logSink writes events as structured log lines: the default keeps the trail
 // in whatever log pipeline the service already ships.
 type logSink struct{}
 
-func (logSink) Write(ctx context.Context, e Event) {
+func (logSink) Write(ctx context.Context, e Event) error {
 	obs.Info(ctx, "audit",
 		"audit_at", e.At.UTC().Format(time.RFC3339Nano),
 		"audit_actor", e.Actor,
@@ -105,4 +105,5 @@ func (logSink) Write(ctx context.Context, e Event) {
 		"audit_result", string(e.Result),
 		"audit_detail", e.Detail,
 	)
+	return nil
 }

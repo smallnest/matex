@@ -12,9 +12,12 @@ import (
 
 	"github.com/smallnest/matex/internal/domain/helloworld"
 	"github.com/smallnest/matex/pkg/core/config"
+	"github.com/smallnest/matex/pkg/core/db"
 	"github.com/smallnest/matex/pkg/core/httpx"
 	"github.com/smallnest/matex/pkg/core/kafka"
+	"github.com/smallnest/matex/pkg/core/memcache"
 	"github.com/smallnest/matex/pkg/core/obs"
+	"github.com/smallnest/matex/pkg/core/redis"
 	"github.com/smallnest/matex/pkg/core/verticle"
 )
 
@@ -40,27 +43,29 @@ func (s *DemoService) Setup(ctx context.Context, env *verticle.Env) error {
 		return err
 	}
 	deps := helloworld.Deps{Greeting: s.cfg.Greeting}
-	if db, ok := env.DB(); ok {
-		deps.DB = db
+	if d, ok := db.From(env); ok {
+		deps.DB = d
 	}
-	if rc, ok := env.Redis(); ok {
+	if rc, ok := redis.From(env); ok {
 		deps.Redis = rc
 	}
-	if mc, ok := env.Memcache(); ok {
+	if mc, ok := memcache.From(env); ok {
 		deps.Memcache = mc
 	}
-	if p, ok := env.Kafka(); ok {
+	if p, ok := kafka.From(env); ok {
 		deps.Producer = p
 	}
 	s.hello = helloworld.New(deps)
 
 	// Optional consumer: enable with `consume: true` in config.
 	if s.cfg.Consume {
-		env.Block("greeting-consumer", func(ctx context.Context) error {
-			return kafka.RunConsumer(ctx, env.KafkaCfg,
-				"demo-greetings", []string{helloworld.TopicGreetings},
-				s.hello.HandleGreetingEvent)
-		})
+		if kcfg, ok := kafka.ConfigFrom(env); ok {
+			env.Block("greeting-consumer", func(ctx context.Context) error {
+				return kafka.RunConsumer(ctx, kcfg,
+					"demo-greetings", []string{helloworld.TopicGreetings},
+					s.hello.HandleGreetingEvent)
+			})
+		}
 	}
 
 	// gRPC client to a peer service (optional): the connection is

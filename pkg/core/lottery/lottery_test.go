@@ -37,8 +37,11 @@ func TestPercentExtremes(t *testing.T) {
 			t.Fatal("Percent(>=100) lost")
 		}
 	}
-	if l := Percent(29.9); l.wins != 299000 || l.of != 1_000_000 {
-		t.Fatalf("Percent(29.9) = %+v, want 299000/1000000", l)
+	if l := Percent(29.9); !l.byProb || l.prob != 0.299 {
+		t.Fatalf("Percent(29.9) = %+v, want byProb with prob=0.299", l)
+	}
+	if l := Percent(0.00001); !l.byProb || l.prob <= 0 {
+		t.Fatalf("Percent(0.00001) lost sub-step precision: %+v", l)
 	}
 }
 

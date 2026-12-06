@@ -670,13 +670,13 @@ func TestFailedRetryForgetPrune(t *testing.T) {
 	// The first job, the retried one and job 3 all failed at t+1h, so
 	// they are 2h old now; the oldest (t+0) went earlier, via ForgetFailed.
 	if err != nil || n != 2 {
-		t.Fatalf("PruneFailed = %d, %v; want 2 (all but the forgotten oldest %d)", n, err, oldest.ID)
+		t.Fatalf("PruneFailed = %d, %v; want 2 (all but the forgotten oldest %s)", n, err, oldest.ID)
 	}
 }
 
 func TestRetryFailedOfUnknownID(t *testing.T) {
 	q, _ := setup(t)
-	if err := q.RetryFailed(t.Context(), 404); err == nil {
+	if err := q.RetryFailed(t.Context(), "missing"); err == nil {
 		t.Fatal("RetryFailed of a missing id succeeded")
 	}
 }
@@ -784,7 +784,7 @@ func TestBatchDispatchInsideTxRunsAfterCommit(t *testing.T) {
 	b, _ := q.Batch(t.Context(), []Job{Unit{ID: 1}})
 	var ran atomic.Int32
 	b.OnSuccess(func(context.Context, *Batch) error { ran.Add(1); return nil })
-	if err := WithTx(t.Context(), q.db, func(ctx context.Context, tx *db.Tx) error {
+	if err := q.db.WithTx(t.Context(), func(ctx context.Context, tx *db.Tx) error {
 		return b.Dispatch(ctx, q)
 	}); err != nil {
 		t.Fatal(err)
@@ -847,7 +847,7 @@ func TestWithTxJoinsBatch(t *testing.T) {
 	if err := b.Dispatch(t.Context(), q); err != nil {
 		t.Fatal(err)
 	}
-	if err := WithTx(t.Context(), q.db, func(ctx context.Context, tx *db.Tx) error {
+	if err := q.db.WithTx(t.Context(), func(ctx context.Context, tx *db.Tx) error {
 		_, err := q.DispatchMany(ctx, []Job{Unit{ID: 2}, Unit{ID: 3}, Unit{ID: 2}, Unit{ID: 3}},
 			OnQueue(DefaultQueue), InBatch(b.ID))
 		return err
@@ -1156,5 +1156,122 @@ func TestDispatchManyPreservesStrictOrder(t *testing.T) {
 	orderMu.Unlock()
 	if !slices.Equal(got, []int{1, 2, 3, 4, 5}) {
 		t.Fatalf("order = %v, want [1 2 3 4 5]", got)
+	}
+}
+
+type shutdownBlockJob struct {
+	Key string `json:"key"`
+}
+
+var shutdownStarted sync.Map
+
+func (shutdownBlockJob) JobName() string { return "queue.shutdownBlockJob" }
+
+func (j shutdownBlockJob) Handle(ctx context.Context) error {
+	if ch, ok := shutdownStarted.LoadAndDelete(j.Key); ok {
+		close(ch.(chan struct{}))
+	}
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func init() {
+	Register[shutdownBlockJob]("queue.shutdownBlockJob")
+}
+
+func TestShutdownReleasesJobWithoutConsumingAttempt(t *testing.T) {
+	q, _ := setup(t)
+	started := make(chan struct{})
+	shutdownStarted.Store("shut-1", started)
+
+	jobID, err := q.Dispatch(t.Context(), shutdownBlockJob{Key: "shut-1"}, OnTries(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	wctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- q.Work(wctx, WorkerOptions{Sleep: time.Millisecond})
+	}()
+	<-started
+	cancel()
+	<-done
+
+	type rowState struct {
+		Status   string `db:"status"`
+		Attempts int    `db:"attempts"`
+	}
+	row, err := q.db.QueryOne[rowState](t.Context(), `SELECT status, attempts FROM jobs WHERE id = ?`, jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if row.Status != string(StatusPending) || row.Attempts != 0 {
+		t.Fatalf("after shutdown row = %+v, want pending with attempts=0", row)
+	}
+	failed, err := q.Failed(t.Context(), 10)
+	if err != nil || len(failed) != 0 {
+		t.Fatalf("failed_jobs = %+v, %v; want empty", failed, err)
+	}
+}
+
+func TestRetryFailedRestoresBatchCounters(t *testing.T) {
+	resetFixtures()
+	q, _ := setup(t)
+	problems.Store(unitKey(88), problem{err: errBoom})
+
+	var hookFailed bool
+	b, _ := q.Batch(t.Context(), []Job{Unit{ID: 88}})
+	b.OnFailure(func(context.Context, *Batch) error {
+		hookFailed = true
+		return nil
+	})
+	if err := b.Dispatch(t.Context(), q); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.RunOnce(t.Context(), WorkerOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	got, err := q.FindBatch(t.Context(), b.ID)
+	if err != nil || got.Pending() != 0 || got.Failed != 1 || !got.Done() || !hookFailed {
+		t.Fatalf("after fail: batch = %+v, err=%v, hookFailed=%v", got, err, hookFailed)
+	}
+
+	failed, err := q.Failed(t.Context(), 10)
+	if err != nil || len(failed) != 1 {
+		t.Fatalf("failed = %+v, %v", failed, err)
+	}
+	if err := q.RetryFailed(t.Context(), failed[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	got, err = q.FindBatch(t.Context(), b.ID)
+	if err != nil || got.Pending() != 1 || got.Failed != 0 || got.Done() {
+		t.Fatalf("after retry: batch = %+v, %v; want pending=1 failed=0 done=false", got, err)
+	}
+
+	problems.Delete(unitKey(88))
+	if n, err := q.RunOnce(t.Context(), WorkerOptions{}); err != nil || n != 1 {
+		t.Fatalf("RunOnce after retry = %d, %v", n, err)
+	}
+	got, err = q.FindBatch(t.Context(), b.ID)
+	if err != nil || got.Pending() != 0 || got.Failed != 0 || !got.Done() {
+		t.Fatalf("after completion: batch = %+v, err=%v", got, err)
+	}
+}
+
+func BenchmarkQueueDispatchClaim(b *testing.B) {
+	d := dbtest.Start(b)
+	q := New(d)
+	if err := q.CreateTables(b.Context()); err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := q.Dispatch(b.Context(), Unit{ID: 1}); err != nil {
+			b.Fatal(err)
+		}
+		if _, err := q.RunOnce(b.Context(), WorkerOptions{Once: true}); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

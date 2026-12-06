@@ -5,11 +5,12 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/resource"
@@ -17,44 +18,37 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-// scopeName identifies this framework as the tracer's instrumentation
-// scope (the value that shows up in the "otel.scope.name" attribute).
 const scopeName = "github.com/smallnest/matex"
 
-// provider is the tracer provider obs hands out. It is kept separate from
-// OpenTelemetry's process-global one on purpose: the global can only be
-// set once and refuses to be set back, which would make "turn tracing off
-// again" impossible — and untestable.
-var (
-	providerMu sync.RWMutex
-	provider   trace.TracerProvider
-)
+type traceState struct {
+	provider trace.TracerProvider
+	tracer   trace.Tracer
+}
+
+var currentTrace atomic.Pointer[traceState]
 
 // Tracer returns this framework's tracer.
 func Tracer() trace.Tracer {
-	providerMu.RLock()
-	p := provider
-	providerMu.RUnlock()
-	if p != nil {
-		return p.Tracer(scopeName)
+	if s := currentTrace.Load(); s != nil {
+		return s.tracer
 	}
 	return otel.Tracer(scopeName)
 }
 
-// setProvider swaps the provider obs uses; nil falls back to the global
-// (no-op) one.
 func setProvider(p trace.TracerProvider) {
-	providerMu.Lock()
-	provider = p
-	providerMu.Unlock()
+	if p == nil {
+		currentTrace.Store(nil)
+		return
+	}
+	currentTrace.Store(&traceState{provider: p, tracer: p.Tracer(scopeName)})
 }
 
-// tracingEnabled reports whether obs has a real provider installed.
-func tracingEnabled() bool {
-	providerMu.RLock()
-	defer providerMu.RUnlock()
-	return provider != nil
+// TracingEnabled reports whether obs has an active tracer provider installed.
+func TracingEnabled() bool {
+	return currentTrace.Load() != nil
 }
+
+func tracingEnabled() bool { return TracingEnabled() }
 
 // noopSpan is what the disabled paths hand back: a valid Span whose every
 // method is a no-op, so callers can End() it unconditionally.
@@ -112,11 +106,14 @@ func InitTracing(ctx context.Context, service string, cfg TraceConfig) (shutdown
 		sdktrace.WithSampler(traceSampler(cfg.SampleRatio)),
 	}
 	if cfg.Endpoint != "" {
-		exp, err := otlptracegrpc.New(ctx,
+		grpcOpts := []otlptracegrpc.Option{
 			otlptracegrpc.WithEndpoint(cfg.Endpoint),
-			otlptracegrpc.WithInsecure(), // OTLP/gRPC is in-cluster; TLS is the mesh's job
 			otlptracegrpc.WithTimeout(cfg.ExportTimeout),
-		)
+		}
+		if cfg.Insecure {
+			grpcOpts = append(grpcOpts, otlptracegrpc.WithInsecure())
+		}
+		exp, err := otlptracegrpc.New(ctx, grpcOpts...)
 		if err != nil {
 			return nil, fmt.Errorf("obs: otlp exporter: %w", err)
 		}
@@ -220,6 +217,17 @@ func StartHTTPSpan(ctx context.Context, r *http.Request) (context.Context, trace
 // EndHTTPSpan records the outcome and closes the span.
 func EndHTTPSpan(span trace.Span, status int) {
 	span.SetAttributes(attribute.Int("http.response.status_code", status))
+	span.End()
+}
+
+// EndRPCSpan records an RPC outcome (recording err if non-nil) and closes span.
+func EndRPCSpan(span trace.Span, err error) {
+	if err != nil {
+		span.RecordError(err)
+		span.SetStatus(codes.Error, err.Error())
+	} else {
+		span.SetStatus(codes.Ok, "")
+	}
 	span.End()
 }
 

@@ -1,88 +1,235 @@
-// Package queue runs jobs in the background, stored in the database the
-// application already has. A job is a Go value whose exported fields are
-// its input and whose Handle method is its work:
-//
-//	type SendMail struct {
-//		UserID int64 `json:"user_id"`
-//	}
-//
-//	func (SendMail) JobName() string { return "SendMail" }
-//	func (j SendMail) Handle(ctx context.Context) error { return mail.Send(ctx, j.UserID) }
-//
-//	q := queue.New(env.RequireDB())
-//	if err := q.CreateTables(ctx); err != nil { ... } // once; or ship the DDL as a migration
-//	if _, err := q.Dispatch(ctx, SendMail{UserID: 7}); err != nil { ... }
-//
-// A worker process (often the same binary) runs them:
-//
-//	go q.Work(ctx, queue.WorkerOptions{Queues: []string{"default"}, Concurrency: 4})
-//
-// The worker claims rows with an atomic UPDATE, so any number of processes
-// may run the same queues without running a job twice. A failed attempt is
-// retried with backoff, up to the job's Options.Tries; then it goes to
-// failed_jobs, where it can be inspected, retried or forgotten. Dispatch
-// inside db.WithTx waits for the commit (db.AfterCommit) and is dropped on
-// rollback.
-//
-// It is modelled on go.laravel.com/queue's database driver (MIT), reduced
-// to what matex needs: one database, no debounce, middleware or chains.
-//
-// Storage: job and batch IDs are 32 hex characters (a version 7 UUID's 128
-// bits without dashes, so they sort by dispatch time), generated in Go —
-// no identity column, so the DDL is the same on PostgreSQL, MySQL and
-// SQLite. Timestamps and durations are INTEGER Unix nanoseconds; the job
-// payload is JSON text. A row in jobs has status "pending" (waiting, maybe
-// for available_at) or "reserved" (claimed by a worker). A job that
-// succeeds is deleted; a job that runs out of tries is copied to
-// failed_jobs (status "failed") and deleted.
+// Package queue provides a database-backed job queue and batch coordinator.
 package queue
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/smallnest/matex/pkg/core/clock"
 	"github.com/smallnest/matex/pkg/core/db"
 	"github.com/smallnest/matex/pkg/core/errs"
+	"github.com/smallnest/matex/pkg/core/id"
 	"github.com/smallnest/matex/pkg/core/jsonx"
 )
 
-// Queue dispatches and runs jobs against one database. It is safe for
-// concurrent use.
+const (
+	// DefaultQueue is the queue name used when no explicit queue is configured.
+	DefaultQueue = "default"
+	// DefaultLease bounds how long a worker may hold a claimed row before expiry.
+	DefaultLease = 30 * time.Second
+
+	chunkSize = 64
+)
+
+var (
+	// ErrUnknownJob reports that no job type was registered under the row's name.
+	ErrUnknownJob = errors.New("queue: unknown job type")
+	// ErrBatchCancelled is returned when adding jobs to a cancelled batch.
+	ErrBatchCancelled = errors.New("queue: batch is cancelled")
+)
+
+// Status describes a row's execution state in jobs.
+type Status string
+
+const (
+	StatusPending  Status = "pending"
+	StatusReserved Status = "reserved"
+	StatusFailed   Status = "failed"
+)
+
+// Job is a unit of background work persisted as JSON in the jobs table.
+type Job interface {
+	Handle(context.Context) error
+}
+
+// Named supplies a stable job name independent of Go package or type renames.
+type Named interface {
+	JobName() string
+}
+
+// Optioner supplies default dispatch options for a job type.
+type Optioner interface {
+	JobOptions() Options
+}
+
+// Failer is invoked when a job exhausts retries or exceeds MaxExceptions.
+type Failer interface {
+	Failed(context.Context, error) error
+}
+
+// Options configures routing, delay, retries, timeout, and failure limits.
+type Options struct {
+	Queue         string
+	Delay         time.Duration
+	After         time.Time
+	Tries         int
+	Backoff       []time.Duration
+	Timeout       time.Duration
+	MaxExceptions int
+}
+
+func (o Options) backoffFor(attempt int) time.Duration {
+	if len(o.Backoff) == 0 {
+		return 0
+	}
+	idx := attempt - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(o.Backoff) {
+		idx = len(o.Backoff) - 1
+	}
+	if d := o.Backoff[idx]; d > 0 {
+		return d
+	}
+	return 0
+}
+
+func (o Options) maxExceptionsReached(attempt int) bool {
+	return o.MaxExceptions > 0 && attempt >= o.MaxExceptions
+}
+
+// TimeoutError is the context cause attached when a job exceeds Options.Timeout.
+type TimeoutError struct{ Timeout time.Duration }
+
+func (e *TimeoutError) Error() string { return "queue: job timed out after " + e.Timeout.String() }
+
+// TimeoutErrorOf reports whether ctx was cancelled due to a job attempt timeout.
+func TimeoutErrorOf(ctx context.Context) (*TimeoutError, bool) {
+	var e *TimeoutError
+	if ctx == nil {
+		return nil, false
+	}
+	ok := errors.As(context.Cause(ctx), &e)
+	return e, ok
+}
+
+// PanicError captures a panic value and stack recovered from a job or batch hook.
+type PanicError struct {
+	Value any
+	Stack []byte
+}
+
+func (e *PanicError) Error() string { return fmt.Sprintf("queue: panic: %v", e.Value) }
+
+func (e *PanicError) Unwrap() error {
+	if err, ok := e.Value.(error); ok {
+		return err
+	}
+	return nil
+}
+
+// ReservedJob describes a job claimed by a worker for RunOnceWith observation.
+type ReservedJob struct {
+	ID       string
+	Queue    string
+	Name     string
+	Payload  jsonx.Value
+	Attempts int
+	BatchID  string
+	Options  Options
+}
+
+// FailedJob represents a row stored in failed_jobs.
+type FailedJob struct {
+	ID        string
+	JobID     string
+	Queue     string
+	Name      string
+	Payload   jsonx.Value
+	Exception string
+	Attempts  int
+	FailedAt  time.Time
+	BatchID   string
+	Options   Options
+}
+
+type jobEntry struct {
+	elem  reflect.Type
+	isPtr bool
+}
+
+var (
+	registryMu   sync.RWMutex
+	registryMap  = map[string]jobEntry{}
+	registryFast atomic.Bool
+)
+
+// Register binds a stable name to job type T so workers can reconstruct it.
+func Register[T Job](name string) {
+	if name == "" {
+		panic("queue: Register requires non-empty name")
+	}
+	t := reflect.TypeFor[T]()
+	isPtr := t.Kind() == reflect.Pointer
+	elem := t
+	if isPtr {
+		elem = t.Elem()
+	}
+	if elem.Kind() == reflect.Interface {
+		panic("queue: Register cannot register interface type")
+	}
+
+	registryMu.Lock()
+	defer registryMu.Unlock()
+	if _, exists := registryMap[name]; exists {
+		panic("queue: job type already registered: " + name)
+	}
+	registryMap[name] = jobEntry{elem: elem, isPtr: isPtr}
+	registryFast.Store(true)
+}
+
+func lookupJob(name string) (jobEntry, bool) {
+	if !registryFast.Load() {
+		return jobEntry{}, false
+	}
+	registryMu.RLock()
+	e, ok := registryMap[name]
+	registryMu.RUnlock()
+	return e, ok
+}
+
+func (q *Queue) resolve(name string, payload jsonx.Value) (Job, error) {
+	entry, ok := lookupJob(name)
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", ErrUnknownJob, name)
+	}
+	ptr := reflect.New(entry.elem)
+	if len(payload) > 0 {
+		if err := jsonx.Unmarshal(payload, ptr.Interface(), jsonx.Duration); err != nil {
+			return nil, fmt.Errorf("queue: unmarshal %s: %w", name, err)
+		}
+	}
+	if entry.isPtr {
+		return ptr.Interface().(Job), nil
+	}
+	return ptr.Elem().Interface().(Job), nil
+}
+
+// Queue manages job persistence, workers, failed rows, and batches.
 type Queue struct {
-	db *db.DB
-
-	// Lease is how long a claimed job stays hidden from other workers
-	// before it is assumed abandoned (crashed worker) and may be claimed
-	// again. Each attempt extends its own claim to Timeout + Lease, so a
-	// job slower than Lease is not stolen while it runs. Zero means
-	// DefaultLease.
+	db    *db.DB
+	Now   func() time.Time
 	Lease time.Duration
-	// Now is the clock. Tests replace it to advance time without
-	// sleeping. Nil means time.Now.
-	Now func() time.Time
 }
 
-// DefaultLease is the claim lease when Queue.Lease is zero.
-const DefaultLease = 30 * time.Second
-
-// New returns a Queue over d.
+// New constructs a Queue backed by d.
 func New(d *db.DB) *Queue {
-	return &Queue{db: d}
+	return &Queue{db: d, Lease: DefaultLease}
 }
 
-func (q *Queue) now() time.Time {
+func (q *Queue) now(ctx context.Context) time.Time {
 	if q.Now != nil {
 		return q.Now()
 	}
-	return time.Now()
+	return clock.Now(ctx)
 }
 
 func (q *Queue) lease() time.Duration {
@@ -92,160 +239,226 @@ func (q *Queue) lease() time.Duration {
 	return DefaultLease
 }
 
-// DispatchOption adjusts one dispatch. The job's Options
-// (Optioner.JobOptions) are the base; DispatchOptions override them.
+func (q *Queue) querier(ctx context.Context) db.Querier {
+	if tx, ok := db.TxFrom(ctx); ok {
+		return tx
+	}
+	return q.db
+}
+
+var queueTables = []string{
+	`CREATE TABLE IF NOT EXISTS jobs (
+		id VARCHAR(32) PRIMARY KEY,
+		queue VARCHAR(64) NOT NULL,
+		name VARCHAR(128) NOT NULL,
+		payload TEXT NOT NULL,
+		available_at BIGINT NOT NULL,
+		created_at BIGINT NOT NULL,
+		timeout BIGINT NOT NULL,
+		tries INT NOT NULL,
+		backoff TEXT NOT NULL,
+		max_exceptions INT NOT NULL,
+		batch_id VARCHAR(32) NOT NULL DEFAULT '',
+		attempts INT NOT NULL DEFAULT 0,
+		reserved_at BIGINT,
+		status VARCHAR(16) NOT NULL DEFAULT 'pending',
+		expires_at BIGINT
+	)`,
+	`CREATE TABLE IF NOT EXISTS failed_jobs (
+		id VARCHAR(32) PRIMARY KEY,
+		job_id VARCHAR(32) NOT NULL,
+		queue VARCHAR(64) NOT NULL,
+		name VARCHAR(128) NOT NULL,
+		payload TEXT NOT NULL,
+		exception TEXT NOT NULL,
+		attempts INT NOT NULL,
+		failed_at BIGINT NOT NULL,
+		batch_id VARCHAR(32) NOT NULL DEFAULT '',
+		timeout BIGINT NOT NULL,
+		tries INT NOT NULL,
+		backoff TEXT NOT NULL,
+		max_exceptions INT NOT NULL
+	)`,
+	`CREATE TABLE IF NOT EXISTS job_batches (
+		id VARCHAR(32) PRIMARY KEY,
+		name VARCHAR(128) NOT NULL,
+		total INT NOT NULL,
+		pending INT NOT NULL,
+		failed INT NOT NULL,
+		cancelled BOOLEAN NOT NULL DEFAULT FALSE,
+		created_at BIGINT NOT NULL,
+		finished_at BIGINT
+	)`,
+}
+
+var queueIndexSpecs = []struct {
+	name  string
+	table string
+	cols  string
+}{
+	{name: "idx_jobs_claim", table: "jobs", cols: "(queue, status, available_at)"},
+	{name: "idx_jobs_expires", table: "jobs", cols: "(status, expires_at)"},
+	{name: "idx_jobs_batch", table: "jobs", cols: "(batch_id)"},
+	{name: "idx_failed_jobs_failed_at", table: "failed_jobs", cols: "(failed_at)"},
+}
+
+// CreateTables creates queue tables and indexes if absent.
+func (q *Queue) CreateTables(ctx context.Context) error {
+	prefix := "CREATE INDEX IF NOT EXISTS "
+	if q.db.Driver() == db.MySQL {
+		prefix = "CREATE INDEX "
+	}
+	idxs := make([]db.IndexDDL, len(queueIndexSpecs))
+	for i, s := range queueIndexSpecs {
+		idxs[i] = db.IndexDDL{
+			Name:  s.name,
+			Table: s.table,
+			DDL:   prefix + s.name + " ON " + s.table + " " + s.cols,
+		}
+	}
+	return db.EnsureSchema(ctx, q.db, queueTables, idxs)
+}
+
+// DispatchOption overrides a job's default dispatch options.
 type DispatchOption func(*dispatchSpec)
 
 type dispatchSpec struct {
-	queue      string
-	delay      time.Duration
-	delayUntil time.Time
-	tries      int
-	backoff    []time.Duration
-	timeout    time.Duration
-	maxExcs    int
-	batchID    string
+	queue   string
+	delay   time.Duration
+	after   time.Time
+	tries   int
+	backoff []time.Duration
+	timeout time.Duration
+	maxExcs int
+	batchID string
 }
 
-// OnQueue names the queue the job is pushed to.
-func OnQueue(name string) DispatchOption { return func(s *dispatchSpec) { s.queue = name } }
+func OnQueue(name string) DispatchOption           { return func(s *dispatchSpec) { s.queue = name } }
+func Delay(d time.Duration) DispatchOption         { return func(s *dispatchSpec) { s.delay = d } }
+func After(t time.Time) DispatchOption             { return func(s *dispatchSpec) { s.after = t } }
+func OnTries(n int) DispatchOption                 { return func(s *dispatchSpec) { s.tries = n } }
+func OnBackoff(ds ...time.Duration) DispatchOption { return func(s *dispatchSpec) { s.backoff = ds } }
+func OnTimeout(d time.Duration) DispatchOption     { return func(s *dispatchSpec) { s.timeout = d } }
+func OnMaxExceptions(n int) DispatchOption         { return func(s *dispatchSpec) { s.maxExcs = n } }
+func InBatch(id string) DispatchOption             { return func(s *dispatchSpec) { s.batchID = id } }
 
-// Delay makes the job available d from now.
-func Delay(d time.Duration) DispatchOption { return func(s *dispatchSpec) { s.delay = d } }
-
-// After makes the job available at t; a past time means now.
-func After(t time.Time) DispatchOption {
-	return func(s *dispatchSpec) { s.delayUntil = t }
-}
-
-// OnTries sets the maximum attempts.
-func OnTries(n int) DispatchOption { return func(s *dispatchSpec) { s.tries = n } }
-
-// OnBackoff sets the wait before each retry; the last entry repeats.
-func OnBackoff(ds ...time.Duration) DispatchOption {
-	return func(s *dispatchSpec) { s.backoff = ds }
-}
-
-// OnTimeout bounds each attempt.
-func OnTimeout(d time.Duration) DispatchOption { return func(s *dispatchSpec) { s.timeout = d } }
-
-// OnMaxExceptions fails the job for good once n attempts returned an
-// error, even if tries remain.
-func OnMaxExceptions(n int) DispatchOption { return func(s *dispatchSpec) { s.maxExcs = n } }
-
-// InBatch adds the job to an existing batch. Its outcome counts toward
-// that batch just as a job dispatched through [Queue.Batch] does.
-func InBatch(id string) DispatchOption { return func(s *dispatchSpec) { s.batchID = id } }
-
-// jobOptions reads the policy a job declares for itself.
 func jobOptions(j Job) Options {
+	var opts Options
 	if o, ok := j.(Optioner); ok {
-		return o.JobOptions()
+		opts = o.JobOptions()
 	}
-	return Options{}
+	if opts.Queue == "" {
+		opts.Queue = DefaultQueue
+	}
+	if opts.Tries <= 0 {
+		opts.Tries = 1
+	}
+	return opts
 }
 
-// jobName returns the stable name of j. A job must be named, so a row is
-// still understandable (and failed_jobs still useful) when the type no
-// longer exists.
 func jobName(j Job) (string, error) {
-	if n, ok := j.(Named); ok {
-		if name := n.JobName(); name != "" {
-			return name, nil
-		}
-		return "", errs.Invalid(40001, "queue: %T: empty JobName", j)
+	if j == nil {
+		return "", errors.New("queue: job is nil")
 	}
-	return "", errs.Invalid(40001, "queue: %T must implement JobName() string", j)
+	n, ok := j.(Named)
+	if !ok || n.JobName() == "" {
+		return "", fmt.Errorf("queue: %T does not implement JobName", j)
+	}
+	return n.JobName(), nil
 }
 
-// prepare encodes one job row.
-func prepare(j Job, opts []DispatchOption) (spec dispatchSpec, payload string, err error) {
-	if j == nil {
-		return spec, "", errs.Invalid(40001, "queue: nil job")
+func prepare(j Job, opts []DispatchOption) (spec dispatchSpec, name, payload string, err error) {
+	name, err = jobName(j)
+	if err != nil {
+		return spec, "", "", err
 	}
-	rv := reflect.ValueOf(j)
-	if rv.Kind() == reflect.Pointer && rv.IsNil() {
-		return spec, "", errs.Invalid(40001, "queue: nil job %T", j)
+	base := jobOptions(j)
+	spec = dispatchSpec{
+		queue:   base.Queue,
+		delay:   base.Delay,
+		after:   base.After,
+		tries:   base.Tries,
+		backoff: base.Backoff,
+		timeout: base.Timeout,
+		maxExcs: base.MaxExceptions,
 	}
-	o := jobOptions(j)
 	for _, opt := range opts {
-		opt(&spec)
-	}
-	if spec.queue == "" {
-		spec.queue = o.Queue
+		if opt != nil {
+			opt(&spec)
+		}
 	}
 	if spec.queue == "" {
 		spec.queue = DefaultQueue
 	}
 	if spec.tries <= 0 {
-		spec.tries = o.Tries
+		spec.tries = 1
 	}
-	if spec.tries <= 0 {
-		spec.tries = DefaultTries
-	}
-	if len(spec.backoff) == 0 {
-		spec.backoff = o.Backoff
-	}
-	if len(spec.backoff) == 0 {
-		spec.backoff = []time.Duration{DefaultBackoff}
-	}
-	if spec.timeout == 0 {
-		spec.timeout = o.Timeout
-	}
-	if spec.maxExcs == 0 {
-		spec.maxExcs = o.MaxExceptions
-	}
-	b, err := jsonx.Marshal(j, jsonx.Duration)
+	raw, err := jsonx.Marshal(j, jsonx.Duration)
 	if err != nil {
-		return spec, "", errs.Invalid(40001, "queue: encode %T: %v", j, err)
+		return spec, "", "", fmt.Errorf("queue: marshal %s: %w", name, err)
 	}
-	return spec, string(b), nil
+	return spec, name, string(raw), nil
 }
 
-// insertSQL is the one INSERT every dispatch path uses. The column order
-// matches insertArg.values (a test asserts it); the literal columns
-// (attempts, reserved_at, status, expires_at) come after the parameters so
-// Column = ? holds for every ?.
-const insertSQL = `INSERT INTO jobs
-	(id, queue, name, payload, available_at, created_at, timeout, tries, backoff, max_exceptions, batch_id,
-	 attempts, reserved_at, status, expires_at)
-	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 'pending', NULL)`
+const insertRowCols = `(id, queue, name, payload, available_at, created_at, timeout, tries, backoff, max_exceptions, batch_id, attempts, reserved_at, status, expires_at)`
 
 type insertArg struct {
-	id, queue, name, payload string
-	availableAt, createdAt   int64
-	timeout                  int64
-	tries                    int
-	backoff                  string
-	maxExcs                  int
-	batchID                  string // "" stores NULL
+	id          string
+	queue       string
+	name        string
+	payload     string
+	availableAt int64
+	createdAt   int64
+	timeout     int64
+	tries       int
+	backoff     string
+	maxExcs     int
+	batchID     string
 }
 
-func (a insertArg) values() []any {
-	var batch any
-	if a.batchID != "" {
-		batch = a.batchID
+func (a insertArg) appendValues(dst []any) []any {
+	return append(dst,
+		a.id, a.queue, a.name, a.payload,
+		a.availableAt, a.createdAt, a.timeout, a.tries, a.backoff, a.maxExcs,
+		a.batchID, 0, nil, string(StatusPending), nil,
+	)
+}
+
+func execInsertRows(ctx context.Context, d db.Querier, rows []insertArg) error {
+	for start := 0; start < len(rows); start += chunkSize {
+		end := min(start+chunkSize, len(rows))
+		batch := rows[start:end]
+		var sb strings.Builder
+		sb.WriteString(`INSERT INTO jobs `)
+		sb.WriteString(insertRowCols)
+		sb.WriteString(` VALUES `)
+		args := make([]any, 0, len(batch)*15)
+		for i, r := range batch {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			sb.WriteString(`(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+			args = r.appendValues(args)
+		}
+		if _, err := db.Exec(ctx, d, sb.String(), args...); err != nil {
+			return err
+		}
 	}
-	return []any{a.id, a.queue, a.name, a.payload, a.availableAt, a.createdAt, a.timeout, a.tries, a.backoff, a.maxExcs, batch}
+	return nil
 }
 
-func (a insertArg) exec(ctx context.Context, d db.Querier) error {
-	_, err := db.Exec(ctx, d, insertSQL, a.values()...)
-	return err
-}
-
-func nanos(d time.Duration) int64 { return int64(d) }
-
-// backoffArg encodes the backoff list as a column of comma-separated
-// nanoseconds. It must never be empty: an empty column reads back as "no
-// list", i.e. the default backoff, and OnBackoff(0) (retry at once) would
-// silently become a 5s wait.
 func backoffArg(ds []time.Duration) string {
-	parts := make([]string, len(ds))
-	for i, d := range ds {
-		parts[i] = strconv.FormatInt(int64(d), 10)
+	if len(ds) == 0 {
+		return ""
 	}
-	return strings.Join(parts, ",")
+	var sb strings.Builder
+	for i, d := range ds {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteString(strconv.FormatInt(int64(d), 10))
+	}
+	return sb.String()
 }
 
 func parseBackoff(s string) ([]time.Duration, error) {
@@ -253,23 +466,28 @@ func parseBackoff(s string) ([]time.Duration, error) {
 		return nil, nil
 	}
 	parts := strings.Split(s, ",")
-	out := make([]time.Duration, len(parts))
-	for i, p := range parts {
-		n, err := strconv.ParseInt(p, 10, 64)
+	out := make([]time.Duration, 0, len(parts))
+	for _, p := range parts {
+		n, err := strconv.ParseInt(strings.TrimSpace(p), 10, 64)
 		if err != nil {
-			return nil, fmt.Errorf("queue: bad backoff %q", s)
+			return nil, err
 		}
-		out[i] = time.Duration(n)
+		out = append(out, time.Duration(n))
 	}
 	return out, nil
 }
 
-// Dispatch stores job for a worker to run and returns its ID. Nothing runs
-// now. Inside a transaction — db.WithTx, or [WithTx] when the dispatch adds
-// jobs to a batch — the insert is deferred with db.AfterCommit: it happens
-// only if the transaction commits, and the ID is valid from the start. If
-// the insert then fails, the error is logged (the committed data cannot be
-// undone) and the job never becomes runnable.
+func availableAt(now time.Time, delay time.Duration, until time.Time) int64 {
+	if !until.IsZero() {
+		return until.UnixNano()
+	}
+	if delay > 0 {
+		return now.Add(delay).UnixNano()
+	}
+	return now.UnixNano()
+}
+
+// Dispatch stores a single job for asynchronous execution.
 func (q *Queue) Dispatch(ctx context.Context, job Job, opts ...DispatchOption) (string, error) {
 	ids, err := q.dispatch(ctx, []Job{job}, opts)
 	if err != nil {
@@ -278,74 +496,73 @@ func (q *Queue) Dispatch(ctx context.Context, job Job, opts ...DispatchOption) (
 	return ids[0], nil
 }
 
-// DispatchMany stores jobs in order and returns their IDs in the same
-// order. All or none are inserted: outside a transaction they share one;
-// inside one, each is deferred and a rolled-back transaction stores none.
+// DispatchMany inserts jobs atomically while preserving submission order.
 func (q *Queue) DispatchMany(ctx context.Context, jobs []Job, opts ...DispatchOption) ([]string, error) {
+	if len(jobs) == 0 {
+		return nil, nil
+	}
 	return q.dispatch(ctx, jobs, opts)
 }
 
 func (q *Queue) dispatch(ctx context.Context, jobs []Job, opts []DispatchOption) ([]string, error) {
-	if len(jobs) == 0 {
-		return []string{}, nil
-	}
-	now := q.now()
-	args := make([]insertArg, len(jobs))
+	now := q.now(ctx)
+	created := now.UnixNano()
+	rows := make([]insertArg, len(jobs))
+	ids := make([]string, len(jobs))
+	batchCounts := map[string]int{}
+
 	for i, j := range jobs {
-		spec, payload, err := prepare(j, opts)
+		spec, name, payload, err := prepare(j, opts)
 		if err != nil {
 			return nil, err
 		}
-		name, err := jobName(j)
-		if err != nil {
-			return nil, err
+		jobID := id.NewCompactAt(now)
+		ids[i] = jobID
+		if spec.batchID != "" {
+			batchCounts[spec.batchID]++
 		}
-		avail := availableAt(now, spec.delay, spec.delayUntil)
-		args[i] = insertArg{
-			id: newID(now), queue: spec.queue, name: name, payload: payload,
-			availableAt: avail, createdAt: now.UnixNano(), timeout: nanos(spec.timeout),
-			tries: spec.tries, backoff: backoffArg(spec.backoff), maxExcs: spec.maxExcs,
-			batchID: spec.batchID,
-		}
-	}
-	ids := make([]string, len(args))
-	for i, a := range args {
-		ids[i] = a.id
-	}
-	counts := map[string]int{}
-	for _, a := range args {
-		if a.batchID != "" {
-			counts[a.batchID]++
+		rows[i] = insertArg{
+			id:          jobID,
+			queue:       spec.queue,
+			name:        name,
+			payload:     payload,
+			availableAt: availableAt(now, spec.delay, spec.after),
+			createdAt:   created,
+			timeout:     int64(spec.timeout),
+			tries:       spec.tries,
+			backoff:     backoffArg(spec.backoff),
+			maxExcs:     spec.maxExcs,
+			batchID:     spec.batchID,
 		}
 	}
 
+	write := func(ctx context.Context, d db.Querier) error {
+		for batchID, count := range batchCounts {
+			if err := addToBatch(ctx, d, batchID, count); err != nil {
+				return err
+			}
+		}
+		return execInsertRows(ctx, d, rows)
+	}
+
 	if db.InTx(ctx) {
-		// Pre-check batches only when the caller passed *db.Tx via queue.WithTx;
-		// querying q.db while a transaction holds the sole SQLite connection would deadlock.
-		if tx := currentTx(ctx); tx != nil {
-			for id := range counts {
-				n, err := db.QueryScalar[int64](ctx, tx, `SELECT COUNT(*) FROM job_batches WHERE id = ?`, id)
+		if tx, ok := db.TxFrom(ctx); ok {
+			for batchID := range batchCounts {
+				cancelled, err := db.QueryScalar[bool](ctx, tx, `SELECT cancelled FROM job_batches WHERE id = ?`, batchID)
+				if errors.Is(err, db.ErrNoRow) {
+					return nil, errs.NotFound(40401, "queue: batch %s not found", batchID)
+				}
 				if err != nil {
 					return nil, wrap("dispatch", err)
 				}
-				if n == 0 {
-					return nil, errs.NotFound(40401, "queue: batch %s not found", id)
+				if cancelled {
+					return nil, ErrBatchCancelled
 				}
 			}
 		}
 		if err := db.AfterCommit(ctx, func(ctx context.Context) error {
 			return wrap("dispatch", q.db.WithTx(ctx, func(ctx context.Context, tx *db.Tx) error {
-				for _, a := range args {
-					if err := a.exec(ctx, tx); err != nil {
-						return err
-					}
-				}
-				for id, n := range counts {
-					if err := addToBatch(ctx, tx, id, n); err != nil {
-						return err
-					}
-				}
-				return nil
+				return write(ctx, tx)
 			}))
 		}); err != nil {
 			return nil, wrap("dispatch", err)
@@ -353,86 +570,213 @@ func (q *Queue) dispatch(ctx context.Context, jobs []Job, opts []DispatchOption)
 		return ids, nil
 	}
 
-	err := q.withTx(ctx, func(ctx context.Context, tx *db.Tx) error {
-		for _, a := range args {
-			if err := a.exec(ctx, tx); err != nil {
-				return err
-			}
+	if len(rows) == 1 && len(batchCounts) == 0 {
+		if err := write(ctx, q.db); err != nil {
+			return nil, wrap("dispatch", err)
 		}
-		for id, n := range counts {
-			if err := addToBatch(ctx, tx, id, n); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	if err != nil {
+		return ids, nil
+	}
+	if err := q.db.WithTx(ctx, func(ctx context.Context, tx *db.Tx) error {
+		return write(ctx, tx)
+	}); err != nil {
 		return nil, wrap("dispatch", err)
 	}
 	return ids, nil
 }
 
-// addToBatch counts n more jobs in a batch. A missing batch fails the
-// dispatch: a job that can never finish its batch would be lost silently.
-func addToBatch(ctx context.Context, tx *db.Tx, id string, n int) error {
-	res, err := tx.Exec(ctx, `UPDATE job_batches SET total = total + ?, pending = pending + ? WHERE id = ?`, n, n, id)
+func addToBatch(ctx context.Context, d db.Querier, batchID string, n int) error {
+	res, err := db.Exec(ctx, d,
+		`UPDATE job_batches SET total = total + ?, pending = pending + ?, finished_at = NULL WHERE id = ? AND cancelled = FALSE`,
+		n, n, batchID)
 	if err != nil {
 		return err
 	}
-	if k, err := res.RowsAffected(); err == nil && k == 0 {
-		return errs.NotFound(40401, "queue: batch %s not found", id)
+	aff, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if aff > 0 {
+		return nil
+	}
+	cancelled, err := db.QueryScalar[bool](ctx, d, `SELECT cancelled FROM job_batches WHERE id = ?`, batchID)
+	if errors.Is(err, db.ErrNoRow) {
+		return errs.NotFound(40401, "queue: batch %s not found", batchID)
+	}
+	if err != nil {
+		return err
+	}
+	if cancelled {
+		return ErrBatchCancelled
+	}
+	return fmt.Errorf("queue: batch %q unavailable", batchID)
+}
+
+const failedCols = `id, job_id, queue, name, payload, exception, attempts, failed_at, batch_id, timeout, tries, backoff, max_exceptions`
+
+type failedRow struct {
+	ID            string `db:"id"`
+	JobID         string `db:"job_id"`
+	Queue         string `db:"queue"`
+	Name          string `db:"name"`
+	Payload       string `db:"payload"`
+	Exception     string `db:"exception"`
+	Attempts      int    `db:"attempts"`
+	FailedAt      int64  `db:"failed_at"`
+	BatchID       string `db:"batch_id"`
+	Timeout       int64  `db:"timeout"`
+	Tries         int    `db:"tries"`
+	Backoff       string `db:"backoff"`
+	MaxExceptions int    `db:"max_exceptions"`
+}
+
+func (r failedRow) toFailed() FailedJob {
+	backoff, _ := parseBackoff(r.Backoff)
+	return FailedJob{
+		ID:        r.ID,
+		JobID:     r.JobID,
+		Queue:     r.Queue,
+		Name:      r.Name,
+		Payload:   jsonx.Value(r.Payload),
+		Exception: r.Exception,
+		Attempts:  r.Attempts,
+		FailedAt:  time.Unix(0, r.FailedAt),
+		BatchID:   r.BatchID,
+		Options: Options{
+			Queue:         r.Queue,
+			Timeout:       time.Duration(r.Timeout),
+			Tries:         r.Tries,
+			Backoff:       backoff,
+			MaxExceptions: r.MaxExceptions,
+		},
+	}
+}
+
+// Count returns the number of jobs in queue matching status (empty counts all).
+func (q *Queue) Count(ctx context.Context, queue string, status Status) (int64, error) {
+	if queue == "" && status == "" {
+		return db.QueryScalar[int64](ctx, q.querier(ctx), `SELECT COUNT(*) FROM jobs`)
+	}
+	var clauses []string
+	var args []any
+	if queue != "" {
+		clauses = append(clauses, "queue = ?")
+		args = append(args, queue)
+	}
+	if status != "" {
+		clauses = append(clauses, "status = ?")
+		args = append(args, string(status))
+	}
+	return db.QueryScalar[int64](ctx, q.querier(ctx), `SELECT COUNT(*) FROM jobs WHERE `+strings.Join(clauses, " AND "), args...)
+}
+
+// Failed lists failed jobs ordered newest first.
+func (q *Queue) Failed(ctx context.Context, limit int) ([]FailedJob, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := db.QueryAll[failedRow](ctx, q.querier(ctx),
+		`SELECT `+failedCols+` FROM failed_jobs ORDER BY failed_at DESC, id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, wrap("failed", err)
+	}
+	out := make([]FailedJob, len(rows))
+	for i, r := range rows {
+		out[i] = r.toFailed()
+	}
+	return out, nil
+}
+
+// RetryFailed moves failed job id back onto its queue with attempts reset to zero.
+func (q *Queue) RetryFailed(ctx context.Context, id string) error {
+	now := q.now(ctx).UnixNano()
+	return q.db.WithTx(ctx, func(ctx context.Context, tx *db.Tx) error {
+		r, err := tx.QueryOne[failedRow](ctx, `SELECT `+failedCols+` FROM failed_jobs WHERE id = ?`, id)
+		if err != nil {
+			return wrap("retry failed", err)
+		}
+		if _, ok := lookupJob(r.Name); !ok {
+			return fmt.Errorf("%w: %s", ErrUnknownJob, r.Name)
+		}
+		res, err := tx.Exec(ctx, `DELETE FROM failed_jobs WHERE id = ?`, id)
+		if err != nil {
+			return wrap("retry failed", err)
+		}
+		if n, err := res.RowsAffected(); err != nil || n == 0 {
+			if err != nil {
+				return wrap("retry failed", err)
+			}
+			return db.ErrNoRow
+		}
+		if r.BatchID != "" {
+			res, err := tx.Exec(ctx,
+				`UPDATE job_batches SET pending = pending + 1, failed = CASE WHEN failed > 0 THEN failed - 1 ELSE 0 END, finished_at = NULL WHERE id = ? AND cancelled = FALSE`,
+				r.BatchID)
+			if err != nil {
+				return wrap("retry failed batch", err)
+			}
+			if aff, _ := res.RowsAffected(); aff == 0 {
+				cancelled, cerr := tx.QueryScalar[bool](ctx, `SELECT cancelled FROM job_batches WHERE id = ?`, r.BatchID)
+				if cerr == nil && cancelled {
+					return ErrBatchCancelled
+				}
+			}
+		}
+		return execInsertRows(ctx, tx, []insertArg{{
+			id:          r.JobID,
+			queue:       r.Queue,
+			name:        r.Name,
+			payload:     r.Payload,
+			availableAt: now,
+			createdAt:   now,
+			timeout:     r.Timeout,
+			tries:       r.Tries,
+			backoff:     r.Backoff,
+			maxExcs:     r.MaxExceptions,
+			batchID:     r.BatchID,
+		}})
+	})
+}
+
+// ForgetFailed deletes a failed job record by ID.
+func (q *Queue) ForgetFailed(ctx context.Context, id string) error {
+	res, err := q.db.Exec(ctx, `DELETE FROM failed_jobs WHERE id = ?`, id)
+	if err != nil {
+		return wrap("forget failed", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return wrap("forget failed", err)
+	}
+	if n == 0 {
+		return db.ErrNoRow
 	}
 	return nil
 }
 
-// availableAt is now+delay, or until when that is later. Negative delays
-// mean now: a retry or a clock without a wall-clock epoch must not store a
-// row that is never due.
-func availableAt(now time.Time, delay time.Duration, until time.Time) int64 {
-	if delay < 0 {
-		delay = 0
+// PruneFailed deletes failed_jobs entries older than olderThan and returns deleted count.
+func (q *Queue) PruneFailed(ctx context.Context, olderThan time.Duration) (int, error) {
+	cutoff := q.now(ctx).Add(-olderThan).UnixNano()
+	res, err := q.db.Exec(ctx, `DELETE FROM failed_jobs WHERE failed_at < ?`, cutoff)
+	if err != nil {
+		return 0, wrap("prune failed", err)
 	}
-	at := now.Add(delay)
-	if until.After(at) {
-		at = until
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, wrap("prune failed", err)
 	}
-	return at.UnixNano()
+	return int(n), nil
 }
 
-var newIDSeq atomic.Uint64
-
-// newID returns 32 lowercase hex characters: a monotonic version 7 UUID (time
-// and sequence ordered) without dashes.
-func newID(now time.Time) string {
-	var b [16]byte
-	_, _ = rand.Read(b[:])
-	ms := uint64(now.UnixMilli())
-	b[0] = byte(ms >> 40)
-	b[1] = byte(ms >> 32)
-	b[2] = byte(ms >> 24)
-	b[3] = byte(ms >> 16)
-	b[4] = byte(ms >> 8)
-	b[5] = byte(ms)
-	seq := newIDSeq.Add(1)
-	b[6] = 0x70 | byte((seq>>24)&0x0f)
-	b[7] = byte((seq >> 16) & 0xff)
-	b[8] = 0x80 | byte((seq>>10)&0x3f)
-	b[9] = byte((seq >> 2) & 0xff)
-	b[10] = (byte(seq&0x03) << 6) | (b[10] & 0x3f)
-	return hex.EncodeToString(b[:])
-}
-
-// wrap turns a store error into an errs kind the HTTP layer understands.
 func wrap(op string, err error) error {
 	if err == nil {
 		return nil
 	}
-	var e *errs.Error
-	if errors.As(err, &e) {
-		return err
-	}
-	if errors.Is(err, db.ErrNoRow) {
-		return errs.NotFound(40401, "queue: %s: not found", op)
-	}
 	return fmt.Errorf("queue: %s: %w", op, err)
+}
+
+func deref(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
 }

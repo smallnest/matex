@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"runtime/debug"
 	"sync"
 	"time"
 
+	coreclock "github.com/smallnest/matex/pkg/core/clock"
 	"github.com/smallnest/matex/pkg/core/errs"
 	"github.com/smallnest/matex/pkg/core/obs"
 )
@@ -39,12 +41,13 @@ type regType struct {
 
 // Runner registers workflows, starts runs, and advances due runs.
 type Runner struct {
-	store       Store
-	nowFn       func() time.Time
-	poll        time.Duration
-	concurrency int
-	notify      func(context.Context, string)
-	stepTimeout time.Duration
+	store         Store
+	nowFn         func() time.Time
+	poll          time.Duration
+	concurrency   int
+	notify        func(context.Context, string)
+	stepTimeout   time.Duration
+	renewInterval time.Duration
 
 	mu     sync.Mutex
 	types  map[string]regType
@@ -65,22 +68,23 @@ func New(cfg Config) (*Runner, error) {
 		conc = 1
 	}
 	return &Runner{
-		store:       cfg.Store,
-		nowFn:       cfg.Now,
-		poll:        poll,
-		concurrency: conc,
-		notify:      cfg.Notify,
-		stepTimeout: cfg.StepTimeout,
-		types:       map[string]regType{},
-		active:      map[string]struct{}{},
+		store:         cfg.Store,
+		nowFn:         cfg.Now,
+		poll:          poll,
+		concurrency:   conc,
+		notify:        cfg.Notify,
+		stepTimeout:   cfg.StepTimeout,
+		renewInterval: leaseDuration / 6,
+		types:         map[string]regType{},
+		active:        map[string]struct{}{},
 	}, nil
 }
 
-func (r *Runner) now() time.Time {
+func (r *Runner) now(ctx context.Context) time.Time {
 	if r.nowFn != nil {
 		return r.nowFn()
 	}
-	return time.Now().UTC()
+	return coreclock.Now(ctx)
 }
 
 // Register adds one workflow type. Typed nil pointers such as (*Order)(nil) are allowed.
@@ -129,6 +133,9 @@ func (r *Runner) newWorkflow(name, input string) (Workflow, error) {
 }
 
 func workflowName(w any) string {
+	if rv := reflect.ValueOf(w); rv.Kind() == reflect.Pointer && rv.IsNil() {
+		w = reflect.New(rv.Type().Elem()).Interface()
+	}
 	if n, ok := w.(Named); ok {
 		return n.WorkflowName()
 	}
@@ -150,8 +157,6 @@ type StartOption func(*startOptions)
 
 type startOptions struct {
 	attrs map[string]string
-	conn  string
-	queue string
 	delay time.Duration
 	purge bool
 }
@@ -165,12 +170,6 @@ func Attribute(k, v string) StartOption {
 		o.attrs[k] = v
 	}
 }
-
-// OnConnection records the queue connection for the run.
-func OnConnection(name string) StartOption { return func(o *startOptions) { o.conn = name } }
-
-// OnQueue records the queue name for the run.
-func OnQueue(name string) StartOption { return func(o *startOptions) { o.queue = name } }
 
 // OnDelay delays the run's first advance by d.
 func OnDelay(d time.Duration) StartOption { return func(o *startOptions) { o.delay = d } }
@@ -236,7 +235,7 @@ func (r *Runner) start(ctx context.Context, key string, w any, opts []StartOptio
 		}
 	}
 
-	now := r.now()
+	now := r.now(ctx)
 	dueAt := now
 	if o.delay > 0 {
 		dueAt = now.Add(o.delay)
@@ -248,8 +247,6 @@ func (r *Runner) start(ctx context.Context, key string, w any, opts []StartOptio
 		Status:     Pending,
 		Input:      input,
 		Key:        key,
-		Connection: o.conn,
-		Queue:      o.queue,
 		DueAt:      dueAt,
 		Attributes: cloneAttrs(o.attrs),
 		Purge:      o.purge,
@@ -275,7 +272,7 @@ func (r *Runner) Resume(ctx context.Context, runID, name string, value any) erro
 	if err != nil {
 		return errs.Invalid(40001, "workflow: encode resume value: %v", err)
 	}
-	ok, err := r.store.Resume(ctx, runID, name, raw, r.now())
+	ok, err := r.store.Resume(ctx, runID, name, raw, r.now(ctx))
 	if err != nil {
 		return err
 	}
@@ -290,7 +287,7 @@ func (r *Runner) Resume(ctx context.Context, runID, name string, value any) erro
 
 // Cancel stops an unfinished run.
 func (r *Runner) Cancel(ctx context.Context, runID string) (bool, error) {
-	return r.store.Cancel(ctx, runID, "cancelled", r.now())
+	return r.store.Cancel(ctx, runID, "cancelled", r.now(ctx))
 }
 
 // Info returns the status, journal, attributes, and output of a run.
@@ -313,13 +310,20 @@ func (r *Runner) List(ctx context.Context, f Filter) ([]Info, error) {
 	if err != nil {
 		return nil, err
 	}
+	if len(recs) == 0 {
+		return nil, nil
+	}
+	ids := make([]string, len(recs))
+	for i, rec := range recs {
+		ids[i] = rec.ID
+	}
+	entriesByID, err := r.store.EntriesFor(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
 	out := make([]Info, len(recs))
 	for i, rec := range recs {
-		entries, err := r.store.Entries(ctx, rec.ID)
-		if err != nil && !errors.Is(err, ErrNotFound) {
-			return nil, err
-		}
-		out[i] = buildInfo(rec, entries)
+		out[i] = buildInfo(rec, entriesByID[rec.ID])
 	}
 	return out, nil
 }
@@ -346,7 +350,7 @@ func (r *Runner) Run(ctx context.Context) error {
 
 // RunOnce claims and advances every due run once.
 func (r *Runner) RunOnce(ctx context.Context) (int, error) {
-	due, err := r.store.ListDue(ctx, r.now())
+	due, err := r.store.ListDue(ctx, r.now(ctx))
 	if err != nil {
 		return 0, err
 	}
@@ -360,16 +364,16 @@ func (r *Runner) RunOnce(ctx context.Context) (int, error) {
 		advanced int
 		firstErr error
 	)
-	for _, rec := range due {
+	for _, id := range due {
 		if ctx.Err() != nil {
 			break
 		}
-		if !r.tryMarkActive(rec.ID) {
+		if !r.tryMarkActive(id) {
 			continue
 		}
 		sem <- struct{}{}
 		wg.Add(1)
-		id := rec.ID
+		id := id
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
@@ -406,15 +410,18 @@ func (r *Runner) unmarkActive(id string) {
 }
 
 func (r *Runner) advance(ctx context.Context, id string) (bool, error) {
-	now := r.now()
+	now := r.now(ctx)
 	claim, err := r.store.Claim(ctx, id, now, now.Add(leaseDuration))
 	if err != nil || claim.Kind != Claimed {
 		return false, err
 	}
 
+	stepCtx, cancelStep := context.WithCancel(ctx)
+	defer cancelStep()
+
 	rctx, stopRenew := context.WithCancel(ctx)
 	renewDone := make(chan struct{})
-	go r.renewLoop(rctx, id, claim.LeaseToken, now.Add(leaseDuration), renewDone)
+	go r.renewLoop(rctx, id, claim.LeaseToken, now.Add(leaseDuration), cancelStep, renewDone)
 	defer func() {
 		stopRenew()
 		<-renewDone
@@ -422,14 +429,16 @@ func (r *Runner) advance(ctx context.Context, id string) (bool, error) {
 
 	w, err := r.newWorkflow(claim.Run.Workflow, claim.Run.Input)
 	if err != nil {
-		_, rerr := r.store.Release(ctx, id, claim.LeaseToken, Outcome{
+		relCtx, relCancel := detachOnCancel(ctx)
+		defer relCancel()
+		_, rerr := r.store.Release(relCtx, id, claim.LeaseToken, Outcome{
 			Status: Failed,
 			Error:  err.Error(),
-		}, time.Time{}, r.now())
+		}, time.Time{}, r.now(relCtx))
 		return true, rerr
 	}
 
-	run := newRun(ctx, r.store, r.now, claim, r.stepTimeout)
+	run := newRun(stepCtx, r.store, func() time.Time { return r.now(stepCtx) }, claim, r.stepTimeout)
 	var (
 		suspended *suspendSignal
 		handleErr error
@@ -441,7 +450,7 @@ func (r *Runner) advance(ctx context.Context, id string) (bool, error) {
 					suspended = &sig
 					return
 				}
-				handleErr = fmt.Errorf("workflow %s panicked: %v", claim.Run.Workflow, p)
+				handleErr = fmt.Errorf("workflow %s panicked: %v\n%s", claim.Run.Workflow, p, debug.Stack())
 			}
 		}()
 		handleErr = w.Handle(run)
@@ -476,18 +485,30 @@ func (r *Runner) advance(ctx context.Context, id string) (bool, error) {
 	default:
 		outcome = Outcome{
 			Status:     Completed,
-			Output:     "null",
 			Attributes: run.attributes(),
 		}
 	}
 
-	_, err = r.store.Release(ctx, id, claim.LeaseToken, outcome, dueAt, r.now())
+	relCtx, relCancel := detachOnCancel(ctx)
+	defer relCancel()
+	_, err = r.store.Release(relCtx, id, claim.LeaseToken, outcome, dueAt, r.now(relCtx))
 	return true, err
 }
 
-func (r *Runner) renewLoop(ctx context.Context, id, token string, initialUntil time.Time, done chan<- struct{}) {
+func detachOnCancel(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx.Err() == nil {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+}
+
+func (r *Runner) renewLoop(ctx context.Context, id, token string, initialUntil time.Time, onLeaseLost context.CancelFunc, done chan<- struct{}) {
 	defer close(done)
-	t := time.NewTicker(leaseDuration / 6)
+	interval := r.renewInterval
+	if interval <= 0 {
+		interval = leaseDuration / 6
+	}
+	t := time.NewTicker(interval)
 	defer t.Stop()
 
 	lt := initialUntil
@@ -496,13 +517,16 @@ func (r *Runner) renewLoop(ctx context.Context, id, token string, initialUntil t
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			now := r.now()
+			now := r.now(ctx)
 			// Renew once at most 1/3 of leaseDuration remains before lt.
 			if !now.After(lt.Add(-leaseDuration / 3)) {
 				continue
 			}
 			nextUntil := now.Add(leaseDuration)
 			if err := r.store.Renew(ctx, id, token, nextUntil, now); err != nil {
+				if onLeaseLost != nil {
+					onLeaseLost()
+				}
 				return
 			}
 			lt = nextUntil

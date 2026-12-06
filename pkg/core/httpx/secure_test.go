@@ -170,3 +170,21 @@ func TestCORSWildcardIsCredentialFree(t *testing.T) {
 		t.Fatalf("credentials = %q with a wildcard", got)
 	}
 }
+
+func TestCORSFiltersHeadersAndRelaxesCORP(t *testing.T) {
+	s := newTestServer(t, Config{Timeout: time.Second})
+	s.UseOuter(CORSPolicy("https://app.example"))
+	s.Handle("GET", "/x", func(context.Context, *http.Request) (any, error) { return "ok", nil })
+
+	req := httptest.NewRequest(http.MethodOptions, "/x", nil)
+	req.Header.Set("Origin", "https://app.example")
+	req.Header.Set("Access-Control-Request-Method", "GET")
+	req.Header.Set("Access-Control-Request-Headers", "Authorization, X-Evil-Header")
+	rec := do(t, s, req)
+	if got := rec.Header().Get("Access-Control-Allow-Headers"); got != "authorization" {
+		t.Fatalf("Allow-Headers = %q, want authorization only", got)
+	}
+	if got := rec.Header().Get("Cross-Origin-Resource-Policy"); got != "cross-origin" {
+		t.Fatalf("CORP = %q, want cross-origin", got)
+	}
+}

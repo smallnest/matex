@@ -31,7 +31,12 @@ type Value = jsontext.Value
 // jsontext.WithIndent("  ").
 type Options = jsonv2.Options
 
+var deterministicOpt = []Options{jsonv2.Deterministic(true)}
+
 func withDeterministic(opts []Options) []Options {
+	if len(opts) == 0 {
+		return deterministicOpt
+	}
 	all := make([]Options, 0, len(opts)+1)
 	all = append(all, jsonv2.Deterministic(true))
 	return append(all, opts...)
@@ -98,7 +103,8 @@ func AppendIndent(dst []byte, src Value, prefix, indent string) ([]byte, error) 
 // (leaving the target unchanged).
 var Duration = Options(jsonv2.JoinOptions(
 	jsonv2.WithMarshalers(jsonv2.MarshalFunc(func(d time.Duration) ([]byte, error) {
-		return []byte(strconv.Quote(d.String())), nil
+		var buf [32]byte
+		return strconv.AppendQuote(buf[:0], d.String()), nil
 	})),
 	jsonv2.WithUnmarshalers(jsonv2.UnmarshalFunc(func(b []byte, d *time.Duration) error {
 		trimmed := bytes.TrimSpace(b)

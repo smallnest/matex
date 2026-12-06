@@ -1,6 +1,5 @@
-// Package redis wraps go-redis with convenient initialization and JSON
-// helpers. Business code uses this package instead of importing
-// go-redis directly (depguard enforces the choke point).
+// Package redis wraps go-redis with initialization, JSON helpers, counters,
+// cache.Store support, and distributed locks.
 package redis
 
 import (
@@ -13,14 +12,18 @@ import (
 	"time"
 
 	goredis "github.com/redis/go-redis/v9"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/smallnest/matex/pkg/core/jsonx"
 )
 
-// defaultPoolSize mirrors the "pool_size" struct tag; keep in sync.
-const defaultPoolSize = 20
+const (
+	defaultPoolSize    = 20
+	defaultDialTimeout = 3 * time.Second
+	defaultRWTimeout   = time.Second
+)
 
-// Config configures the client. Leave Addr empty to disable redis.
+// Config configures the Redis client. Leave Addr empty to disable Redis.
 type Config struct {
 	Addr         string        `json:"addr" env:"REDIS_ADDR"`
 	Username     string        `json:"username" optional:""`
@@ -29,31 +32,45 @@ type Config struct {
 	DialTimeout  time.Duration `json:"dial_timeout" default:"3s"`
 	ReadTimeout  time.Duration `json:"read_timeout" default:"1s"`
 	WriteTimeout time.Duration `json:"write_timeout" default:"1s"`
-	PoolSize     int           `json:"pool_size" default:"20"` // keep in sync with defaultPoolSize
+	PoolSize     int           `json:"pool_size" default:"20"`
 }
 
-// Client is the matex redis client.
+// Client is the matex Redis client.
 type Client struct {
-	c *goredis.Client
+	c  *goredis.Client
+	sf singleflight.Group
 }
 
-// Open creates a client and verifies connectivity with a ping.
+// Open connects to Redis and verifies connectivity with Ping.
 func Open(cfg Config) (*Client, error) {
 	poolSize := cfg.PoolSize
 	if poolSize <= 0 {
 		poolSize = defaultPoolSize
 	}
+	dialTimeout := cfg.DialTimeout
+	if dialTimeout <= 0 {
+		dialTimeout = defaultDialTimeout
+	}
+	readTimeout := cfg.ReadTimeout
+	if readTimeout <= 0 {
+		readTimeout = defaultRWTimeout
+	}
+	writeTimeout := cfg.WriteTimeout
+	if writeTimeout <= 0 {
+		writeTimeout = defaultRWTimeout
+	}
+
 	c := goredis.NewClient(&goredis.Options{
 		Addr:         cfg.Addr,
 		Username:     cfg.Username,
 		Password:     cfg.Password,
 		DB:           cfg.DB,
-		DialTimeout:  cfg.DialTimeout,
-		ReadTimeout:  cfg.ReadTimeout,
-		WriteTimeout: cfg.WriteTimeout,
+		DialTimeout:  dialTimeout,
+		ReadTimeout:  readTimeout,
+		WriteTimeout: writeTimeout,
 		PoolSize:     poolSize,
 	})
-	ctx, cancel := context.WithTimeout(context.Background(), cfg.DialTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), dialTimeout)
 	defer cancel()
 	if err := c.Ping(ctx).Err(); err != nil {
 		_ = c.Close()
@@ -65,37 +82,52 @@ func Open(cfg Config) (*Client, error) {
 // New wraps an existing go-redis client (used by tests).
 func New(c *goredis.Client) *Client { return &Client{c: c} }
 
-// Cmdable exposes the full redis API for anything the helpers don't cover.
+// Cmdable exposes the full go-redis command API.
 func (c *Client) Cmdable() goredis.Cmdable { return c.c }
 
-// Ping checks connectivity.
+// Singleflight returns the client-scoped request coalescing group for pkg/core/cache.
+func (c *Client) Singleflight() *singleflight.Group { return &c.sf }
+
+// Ping verifies Redis connectivity.
 func (c *Client) Ping(ctx context.Context) error { return c.c.Ping(ctx).Err() }
 
-// Close releases the pool.
+// Close closes the underlying Redis pool.
 func (c *Client) Close() error { return c.c.Close() }
 
-// SetJSON marshals v and stores it with a TTL.
+// SetJSON marshals v and stores it with ttl.
 func (c *Client) SetJSON(ctx context.Context, key string, v any, ttl time.Duration) error {
 	b, err := jsonx.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("redis: marshal %s: %w", key, err)
 	}
+	return c.SetBytes(ctx, key, b, ttl)
+}
+
+// SetBytes stores raw bytes under key with ttl.
+func (c *Client) SetBytes(ctx context.Context, key string, b []byte, ttl time.Duration) error {
 	if err := c.c.Set(ctx, key, b, ttl).Err(); err != nil {
 		return fmt.Errorf("redis: set %s: %w", key, err)
 	}
 	return nil
 }
 
-// GetJSON fetches and unmarshals v. ok is false on a cache miss;
-// corruption is returned as an error (decide per case whether to
-// treat it as a miss and overwrite).
-func GetJSON[T any](ctx context.Context, c *Client, key string) (v T, ok bool, err error) {
+// GetBytes reads raw bytes for key; ok is false on a miss.
+func (c *Client) GetBytes(ctx context.Context, key string) ([]byte, bool, error) {
 	b, err := c.c.Get(ctx, key).Bytes()
 	if errors.Is(err, goredis.Nil) {
-		return v, false, nil
+		return nil, false, nil
 	}
 	if err != nil {
-		return v, false, fmt.Errorf("redis: get %s: %w", key, err)
+		return nil, false, fmt.Errorf("redis: get %s: %w", key, err)
+	}
+	return b, true, nil
+}
+
+// GetJSON fetches and unmarshals v. ok is false on miss.
+func GetJSON[T any](ctx context.Context, c *Client, key string) (v T, ok bool, err error) {
+	b, hit, err := c.GetBytes(ctx, key)
+	if err != nil || !hit {
+		return v, false, err
 	}
 	if err := jsonx.Unmarshal(b, &v); err != nil {
 		return v, false, fmt.Errorf("redis: unmarshal %s: %w", key, err)
@@ -103,11 +135,10 @@ func GetJSON[T any](ctx context.Context, c *Client, key string) (v T, ok bool, e
 	return v, true, nil
 }
 
-// IsNotFound reports whether err is a missing-key error, so callers do not
-// have to reach for the driver's sentinel.
+// IsNotFound reports whether err is a missing-key sentinel.
 func IsNotFound(err error) bool { return errors.Is(err, goredis.Nil) }
 
-// Del removes keys (missing keys are not an error).
+// Del removes keys (missing keys are ignored).
 func (c *Client) Del(ctx context.Context, keys ...string) error {
 	if len(keys) == 0 {
 		return nil
@@ -118,12 +149,7 @@ func (c *Client) Del(ctx context.Context, keys ...string) error {
 	return nil
 }
 
-// Claim takes key for ttl, reporting false when someone already holds it.
-//
-// Unlike TryLock the caller never releases it: the key is meant to expire on
-// its own. That is what makes a windowed claim work — "exactly one instance
-// acts in each interval" — where a lock released the moment the work ends
-// would let a second instance with an offset clock act in the same window.
+// Claim atomically sets key for ttl if absent (used for windowed leader election).
 func (c *Client) Claim(ctx context.Context, key string, ttl time.Duration) (bool, error) {
 	ok, err := c.c.SetNX(ctx, key, "1", ttl).Result()
 	if err != nil {
@@ -132,39 +158,29 @@ func (c *Client) Claim(ctx context.Context, key string, ttl time.Duration) (bool
 	return ok, nil
 }
 
-// Script is a reusable Lua script. Wrap atomic read-modify-write sequences
-// that a helper API cannot express in one round trip — counters, sliding
-// windows, compare-and-set.
+// Script wraps a reusable Lua script.
 type Script struct{ s *goredis.Script }
 
-// NewScript compiles src into a reusable script. go-redis sends EVALSHA and
-// transparently falls back to EVAL until the server has it cached.
+// NewScript compiles src into a reusable Script.
 func NewScript(src string) *Script { return &Script{s: goredis.NewScript(src)} }
 
-// RunInt runs the script and returns its integer reply.
 func (s *Script) RunInt(ctx context.Context, c *Client, keys []string, args ...any) (int64, error) {
 	return s.s.Run(ctx, c.c, keys, args...).Int64()
 }
 
-// Run runs the script and returns the raw command, for reply shapes RunInt
-// does not cover.
 func (s *Script) Run(ctx context.Context, c *Client, keys []string, args ...any) *goredis.Cmd {
 	return s.s.Run(ctx, c.c, keys, args...)
 }
 
-// IncrBy increments key by n and returns the new value, arming ttl on the
-// first increment. It is the counter primitive behind fixed-window rate
-// limiting and idempotency bookkeeping.
+// IncrBy atomically adds n to key and arms ttl when key is created or refreshed from zero.
 func (c *Client) IncrBy(ctx context.Context, key string, n int64, ttl time.Duration) (int64, error) {
-	v, err := incrWithTTL.RunInt(ctx, c, []string{key}, n, ttl.Milliseconds())
+	v, err := incrWithTTL.RunInt(ctx, c, []string{key}, n, max(ttl.Milliseconds(), 1))
 	if err != nil {
 		return 0, fmt.Errorf("redis: incr %s: %w", key, err)
 	}
 	return v, nil
 }
 
-// incrWithTTL keeps the counter and its expiry in step: setting them in two
-// calls would let a crash leave a counter that never expires.
 var incrWithTTL = NewScript(`local n = redis.call("incrby", KEYS[1], ARGV[1])
 if n == tonumber(ARGV[1]) then
 	redis.call("pexpire", KEYS[1], ARGV[2])
@@ -177,8 +193,6 @@ func randomToken() string {
 	return hex.EncodeToString(b[:])
 }
 
-// randomToken64 is randomToken as a number; lock.go uses its base-36 form
-// as the per-wait ticket suffix so two waiters on one client never collide.
 func randomToken64() uint64 {
 	var b [8]byte
 	_, _ = rand.Read(b[:])

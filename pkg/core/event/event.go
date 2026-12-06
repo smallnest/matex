@@ -29,6 +29,7 @@ import (
 	"reflect"
 	"runtime/debug"
 	"sync"
+	"sync/atomic"
 
 	"github.com/smallnest/matex/pkg/core/db"
 	"github.com/smallnest/matex/pkg/core/obs"
@@ -46,10 +47,15 @@ type Option func(*subscription)
 // side effects that must not fail the request.
 func Async() Option { return func(s *subscription) { s.async = true } }
 
+type busSnapshot struct {
+	subs  []*subscription
+	cache sync.Map // reflect.Type -> []*subscription
+}
+
 // Bus holds subscriptions and dispatches events.
 type Bus struct {
-	mu   sync.RWMutex
-	subs []*subscription
+	mu   sync.Mutex
+	snap atomic.Pointer[busSnapshot]
 }
 
 // New returns an empty bus.
@@ -61,7 +67,7 @@ var Default = New()
 
 // subscription is one listener and the event type it accepts.
 type subscription struct {
-	typ   reflect.Type // the listener's parameter: the event type or an interface
+	typ   reflect.Type
 	call  func(ctx context.Context, e any) error
 	async bool
 }
@@ -87,7 +93,14 @@ func On[T any](b *Bus, l Listener[T], opts ...Option) (cancel func()) {
 	}
 
 	b.mu.Lock()
-	b.subs = append(b.subs, s)
+	var prev []*subscription
+	if cur := b.snap.Load(); cur != nil {
+		prev = cur.subs
+	}
+	next := make([]*subscription, len(prev)+1)
+	copy(next, prev)
+	next[len(prev)] = s
+	b.snap.Store(&busSnapshot{subs: next})
 	b.mu.Unlock()
 
 	return func() { b.remove(s) }
@@ -105,19 +118,27 @@ func DispatchDefault[T any](ctx context.Context, e T) error { return Dispatch(De
 func (b *Bus) remove(s *subscription) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	for i, cur := range b.subs {
-		if cur == s {
-			b.subs = append(b.subs[:i], b.subs[i+1:]...)
-			return
+	cur := b.snap.Load()
+	if cur == nil {
+		return
+	}
+	for i, item := range cur.subs {
+		if item != s {
+			continue
 		}
+		next := make([]*subscription, 0, len(cur.subs)-1)
+		next = append(next, cur.subs[:i]...)
+		next = append(next, cur.subs[i+1:]...)
+		b.snap.Store(&busSnapshot{subs: next})
+		return
 	}
 }
 
 // Reset removes every subscription. Tests call it in cleanup.
 func (b *Bus) Reset() {
 	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.subs = nil
+	b.snap.Store(&busSnapshot{})
+	b.mu.Unlock()
 }
 
 // HasListeners reports whether anything subscribes to T. A dispatcher can
@@ -130,28 +151,48 @@ func HasListeners[T any](b *Bus) bool { return len(b.matching(reflect.TypeFor[T]
 //
 // A failing listener stops the remaining ones and its error is returned.
 func Dispatch[T any](b *Bus, ctx context.Context, e T) error {
+	if isNilValue(e) {
+		return nil
+	}
 	et := reflect.TypeOf(e)
 	if et == nil {
 		et = reflect.TypeFor[T]()
+	}
+	if _, inTx := db.TxFrom(ctx); inTx {
+		return db.AfterCommit(ctx, func(commitCtx context.Context) error {
+			subs := b.matching(et)
+			if len(subs) == 0 {
+				return nil
+			}
+			return deliver(commitCtx, subs, e)
+		})
 	}
 	subs := b.matching(et)
 	if len(subs) == 0 {
 		return nil
 	}
-	return db.AfterCommit(ctx, func(ctx context.Context) error {
-		return deliver(ctx, subs, e)
-	})
+	return deliver(ctx, subs, e)
 }
 
 // Dispatch notifies this bus's listeners of e.
 func (b *Bus) Dispatch[T any](ctx context.Context, e T) error { return Dispatch(b, ctx, e) }
 
-// deliver calls the listeners in order; async ones go to the background
-// drainer.
+func isNilValue(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Func, reflect.Map, reflect.Slice, reflect.Chan:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
 func deliver[T any](ctx context.Context, subs []*subscription, e T) error {
 	for _, s := range subs {
 		if s.async {
-			s := s
 			task.Background(ctx, func(ctx context.Context) error { return invoke(ctx, s, e) })
 			continue
 		}
@@ -162,7 +203,6 @@ func deliver[T any](ctx context.Context, subs []*subscription, e T) error {
 	return nil
 }
 
-// invoke calls one listener, turning a panic into an error with stack.
 func invoke[T any](ctx context.Context, s *subscription, e T) (err error) {
 	defer func() {
 		if p := recover(); p != nil {
@@ -176,22 +216,27 @@ func invoke[T any](ctx context.Context, s *subscription, e T) (err error) {
 	return s.call(ctx, any(e))
 }
 
-// matching returns the listeners that accept an event of the given type.
 func (b *Bus) matching(eventType reflect.Type) []*subscription {
-	b.mu.RLock()
-	defer b.mu.RUnlock()
+	if eventType == nil {
+		return nil
+	}
+	snap := b.snap.Load()
+	if snap == nil || len(snap.subs) == 0 {
+		return nil
+	}
+	if cached, ok := snap.cache.Load(eventType); ok {
+		return cached.([]*subscription)
+	}
 	var out []*subscription
-	for _, s := range b.subs {
+	for _, s := range snap.subs {
 		if accepts(s.typ, eventType) {
 			out = append(out, s)
 		}
 	}
+	snap.cache.Store(eventType, out)
 	return out
 }
 
-// accepts reports whether a listener of type listen takes the event of
-// type eventType: either it is that type, or it is an interface the event
-// implements.
 func accepts(listen, eventType reflect.Type) bool {
 	if listen == eventType {
 		return true

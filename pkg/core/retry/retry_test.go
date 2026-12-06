@@ -3,9 +3,12 @@ package retry
 import (
 	"context"
 	"errors"
+	"math"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/smallnest/matex/pkg/core/errs"
 )
 
 // noSleep replaces the sleep primitive so tests never actually wait.
@@ -219,5 +222,39 @@ func TestDefaults(t *testing.T) {
 	// A multiplier below 1 would shrink the delay into no backoff at all.
 	if got := (Config{Attempts: 2, Multiplier: 0.5}).withDefaults().Multiplier; got != 2 {
 		t.Fatalf("multiplier = %v, want 2", got)
+	}
+	if got := (Config{Attempts: 2, Multiplier: math.NaN()}).withDefaults().Multiplier; got != 2 {
+		t.Fatalf("NaN multiplier = %v, want 2", got)
+	}
+	if got := (Config{BaseDelay: 10 * time.Second}).withDefaults().MaxDelay; got != 10*time.Second {
+		t.Fatalf("MaxDelay = %v, want 10s", got)
+	}
+}
+
+func TestSkips4xxAndHonorsDelayOverride(t *testing.T) {
+	var cfg Config
+	slept := noSleep(&cfg)
+	cfg.Attempts = 3
+	var calls int32
+	err := Do(context.Background(), cfg, func(context.Context) error {
+		calls++
+		return errs.NotFound(40401, "missing")
+	})
+	if err == nil || calls != 1 {
+		t.Fatalf("4xx was retried: calls=%d err=%v", calls, err)
+	}
+
+	calls = 0
+	*slept = nil
+	cfg.MaxDelay = 5 * time.Second
+	cfg.DelayOverride = func(err error) (time.Duration, bool) {
+		return 30 * time.Second, true
+	}
+	_ = Do(context.Background(), cfg, func(context.Context) error {
+		calls++
+		return errs.RateLimited(42900, "slow down")
+	})
+	if calls != 3 || len(*slept) != 2 || (*slept)[0] != 5*time.Second {
+		t.Fatalf("DelayOverride calls=%d slept=%v", calls, *slept)
 	}
 }

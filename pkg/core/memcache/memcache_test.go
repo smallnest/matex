@@ -256,3 +256,23 @@ func TestSubSecondTTLRoundsUpInsteadOfNeverExpiring(t *testing.T) {
 		t.Fatalf("touch expiry = %d s, want 1", got)
 	}
 }
+
+func TestLongTTLUsesUnixTimestampAndNegativeRejected(t *testing.T) {
+	f := newFakeMemcached(t)
+	mc := f.open()
+
+	if err := mc.SetJSON("neg", 1, -time.Second); err == nil {
+		t.Fatal("negative TTL should be rejected")
+	}
+	before := time.Now().Unix()
+	ttl := 45 * 24 * time.Hour
+	if err := mc.SetJSON("long", 1, ttl); err != nil {
+		t.Fatalf("SetJSON >30d: %v", err)
+	}
+	f.mu.Lock()
+	exp := int64(f.item["long"].expiry)
+	f.mu.Unlock()
+	if exp < before+int64(ttl.Seconds())-5 {
+		t.Fatalf("expiry = %d, want Unix timestamp >= %d", exp, before+int64(ttl.Seconds())-5)
+	}
+}

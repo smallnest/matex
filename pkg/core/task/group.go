@@ -73,13 +73,16 @@ func (g *Group) Wait() error {
 	g.wg.Wait()
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	var err error
+	if len(g.errs) > 0 {
+		err = errors.Join(g.errs...)
+	} else if g.ctx.Err() != nil {
+		err = context.Cause(g.ctx)
+	}
 	if g.cancel != nil {
 		g.cancel(nil)
 	}
-	if len(g.errs) == 0 {
-		return nil
-	}
-	return errors.Join(g.errs...)
+	return err
 }
 
 func (g *Group) init() {
@@ -90,8 +93,18 @@ func (g *Group) init() {
 
 func (g *Group) run(fn Func) {
 	if g.sem != nil {
-		g.sem <- struct{}{}
-		defer func() { <-g.sem }()
+		if g.ctx.Err() != nil {
+			return
+		}
+		select {
+		case g.sem <- struct{}{}:
+			defer func() { <-g.sem }()
+			if g.ctx.Err() != nil {
+				return
+			}
+		case <-g.ctx.Done():
+			return
+		}
 	}
 	if err := call(g.ctx, fn); err != nil {
 		g.fail(err)
@@ -149,6 +162,9 @@ func Map[T, R any](ctx context.Context, items []T, limit int, fn func(ctx contex
 	wg.Wait()
 	if err := errors.Join(errs...); err != nil {
 		return nil, err
+	}
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
 	}
 	return out, nil
 }

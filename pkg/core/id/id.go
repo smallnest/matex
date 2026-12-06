@@ -1,48 +1,102 @@
 // Package id generates identifiers: opaque request ids, and time-sortable
 // keys for rows and jobs.
-//
-// The choice matters more than the format. A random UUID is unguessable
-// and works anywhere, but its keys scatter across a B-tree, which makes
-// indexes and range scans slower as tables grow and makes "the newest
-// rows" hard to ask for. A time-sortable id — UUIDv7 or ULID — inserts at
-// the end of the tree and orders by creation time, so the same column
-// serves primary keys, pagination cursors and the workflow/queue tables,
-// and it needs no integer sequence to coordinate across replicas. This
-// package uses those two; the thin wrappers exist so a service makes
-// the decision once, here, instead of in every file.
 package id
 
 import (
 	"crypto/rand"
+	"encoding/binary"
+	"encoding/hex"
 	"errors"
-	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/oklog/ulid/v2"
 )
 
-// New returns a UUIDv7: 48 bits of unix milliseconds, then random. It
-// sorts by creation time to the millisecond, is safe for concurrent use,
-// and needs no coordination between processes.
-func New() string {
-	u, err := uuid.NewV7()
-	if err != nil {
-		// NewV7 fails only when the random source fails; falling back to
-		// v4 keeps identifiers working rather than failing the request.
-		return uuid.NewString()
+var idSeq atomic.Uint64
+
+func newV7At(now time.Time) [16]byte {
+	var b [16]byte
+	if _, err := rand.Read(b[10:]); err != nil {
+		// Deterministic non-panicking fallback if OS entropy fails.
+		binary.BigEndian.PutUint64(b[8:], uint64(time.Now().UnixNano())^idSeq.Add(1))
 	}
-	return u.String()
+	ms := uint64(max(now.UnixMilli(), 0))
+	b[0] = byte(ms >> 40)
+	b[1] = byte(ms >> 32)
+	b[2] = byte(ms >> 24)
+	b[3] = byte(ms >> 16)
+	b[4] = byte(ms >> 8)
+	b[5] = byte(ms)
+	seq := idSeq.Add(1)
+	b[6] = 0x70 | byte((seq>>24)&0x0f)
+	b[7] = byte((seq >> 16) & 0xff)
+	b[8] = 0x80 | byte((seq>>10)&0x3f)
+	b[9] = byte((seq >> 2) & 0xff)
+	b[10] = (byte(seq&0x03) << 6) | (b[10] & 0x3f)
+	return b
 }
 
-// NewCompact is New without the hyphens: 32 hex characters, for columns
-// and URLs where read-back ergonomics do not matter.
-func NewCompact() string { return strings.ReplaceAll(New(), "-", "") }
+// New returns a time-sortable UUIDv7 string (never panics even if rand fails).
+func New() string {
+	if u, err := uuid.NewV7(); err == nil {
+		return u.String()
+	}
+	b := newV7At(time.Now())
+	var dst [36]byte
+	hex.Encode(dst[0:8], b[0:4])
+	dst[8] = '-'
+	hex.Encode(dst[9:13], b[4:6])
+	dst[13] = '-'
+	hex.Encode(dst[14:18], b[6:8])
+	dst[18] = '-'
+	hex.Encode(dst[19:23], b[8:10])
+	dst[23] = '-'
+	hex.Encode(dst[24:36], b[10:16])
+	return string(dst[:])
+}
 
-// ULID returns a 26-character Crockford-base32 ULID: 48 bits of unix
-// milliseconds, then 80 random bits. It is lexicographically sortable and
-// shorter than a UUIDv7 string.
+// NewCompact returns a 32-hex-char UUIDv7 without hyphens (single allocation).
+func NewCompact() string {
+	var b [16]byte
+	if u, err := uuid.NewV7(); err == nil {
+		b = u
+	} else {
+		b = newV7At(time.Now())
+	}
+	var dst [32]byte
+	hex.Encode(dst[:], b[:])
+	return string(dst[:])
+}
+
+// NewCompactAt returns a strictly monotonic 32-hex-char UUIDv7 at timestamp t.
+func NewCompactAt(t time.Time) string {
+	b := newV7At(t)
+	var dst [32]byte
+	hex.Encode(dst[:], b[:])
+	return string(dst[:])
+}
+
+var (
+	ulidMu      sync.Mutex
+	ulidEntropy = ulid.Monotonic(rand.Reader, 0)
+)
+
+// ULID returns a strictly monotonic 26-character Crockford-base32 ULID.
 func ULID() string {
-	return ulid.Make().String()
+	ulidMu.Lock()
+	u, err := ulid.New(ulid.Timestamp(time.Now()), ulidEntropy)
+	ulidMu.Unlock()
+	if err != nil {
+		var uFallback ulid.ULID
+		_ = uFallback.SetTime(uint64(max(time.Now().UnixMilli(), 0)))
+		b := newV7At(time.Now())
+		copy(uFallback[6:], b[6:])
+		return uFallback.String()
+	}
+	return u.String()
 }
 
 // ParseUUID reports whether s is a UUID and returns its canonical form.
@@ -54,8 +108,7 @@ func ParseUUID(s string) (string, bool) {
 	return u.String(), true
 }
 
-// ParseULID reports whether s is a ULID and returns its canonical
-// (upper-case) form.
+// ParseULID reports whether s is a ULID and returns its canonical upper-case form.
 func ParseULID(s string) (string, bool) {
 	u, err := ulid.Parse(s)
 	if err != nil {
@@ -64,18 +117,19 @@ func ParseULID(s string) (string, bool) {
 	return u.String(), true
 }
 
-// Time returns the 48-bit millisecond timestamp embedded in a UUIDv7 or
-// ULID: the creation time, as the id itself records it. ok is false for
-// anything else, including UUIDv4.
+// Time returns the 48-bit millisecond timestamp embedded in a UUIDv7 or ULID.
 func Time(s string) (ms int64, ok bool) {
-	if u, err := ulid.Parse(s); err == nil {
-		return int64(u.Time()), true
-	}
-	if u, err := uuid.Parse(s); err == nil && u.Version() == 7 {
-		// The first 48 bits are unix milliseconds, big-endian.
-		b := u[0:6]
-		return int64(b[0])<<40 | int64(b[1])<<32 | int64(b[2])<<24 |
-			int64(b[3])<<16 | int64(b[4])<<8 | int64(b[5]), true
+	switch len(s) {
+	case 26:
+		if u, err := ulid.Parse(s); err == nil {
+			return int64(u.Time()), true
+		}
+	case 32, 36:
+		if u, err := uuid.Parse(s); err == nil && u.Version() == 7 {
+			b := u[0:6]
+			return int64(b[0])<<40 | int64(b[1])<<32 | int64(b[2])<<24 |
+				int64(b[3])<<16 | int64(b[4])<<8 | int64(b[5]), true
+		}
 	}
 	return 0, false
 }

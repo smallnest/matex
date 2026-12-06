@@ -3,7 +3,9 @@ package validate
 import (
 	"context"
 	"errors"
+	"math"
 	"net"
+	"net/mail"
 	"net/url"
 	"reflect"
 	"regexp"
@@ -17,18 +19,9 @@ import (
 	"github.com/smallnest/matex/pkg/core/errs"
 )
 
-// Rules run on the normalized Field.Value: pointers are dereferenced and
-// strings trimmed.
+type implicitRule interface{ Implicit() bool }
+type bailRule interface{ isBail() bool }
 
-type implicitRule interface {
-	Implicit() bool
-}
-
-type bailRule interface {
-	isBail() bool
-}
-
-// rule is the built-in rule implementation.
 type rule struct {
 	name     string
 	template string
@@ -39,6 +32,10 @@ type rule struct {
 	sizeKind string
 	textOnly bool
 }
+
+func (r *rule) Rule() string   { return r.name }
+func (r *rule) Implicit() bool { return r.implicit }
+func (r *rule) isBail() bool   { return r.bail }
 
 func (r *rule) Validate(ctx context.Context, f Field) error {
 	if r.passes == nil || r.passes(ctx, f) {
@@ -60,10 +57,6 @@ func (r *rule) Validate(ctx context.Context, f Field) error {
 	return &Failure{Rule: r.name, Message: lookup(messages, tmpl), Replace: r.repl}
 }
 
-func (r *rule) Rule() string   { return r.name }
-func (r *rule) Implicit() bool { return r.implicit }
-func (r *rule) isBail() bool   { return r.bail }
-
 func isImplicit(r Rule) bool {
 	if imp, ok := r.(implicitRule); ok {
 		return imp.Implicit()
@@ -78,142 +71,49 @@ func isBail(r Rule) bool {
 	return false
 }
 
-// Required fails a blank field: nil, null, "" or whitespace, and empty
-// slices and maps. Zero numbers and false pass, as an HTML form sends them.
-var Required Rule = &rule{
-	name:     "required",
-	implicit: true,
-	passes:   func(_ context.Context, f Field) bool { return !f.Empty },
-}
+var (
+	// Required fails a blank field: nil, null, empty/whitespace text, empty slice/map/array.
+	Required Rule = &rule{
+		name:     "required",
+		implicit: true,
+		passes:   func(_ context.Context, f Field) bool { return !f.Empty },
+	}
+	// Bail stops validating its field after the first failure.
+	Bail Rule = &rule{name: "bail", bail: true}
+)
 
-// RequiredIf requires the field when the form field named by goField (its Go
-// name) is present and equals value.
+// RequiredIf requires the field when goField is present and equals value.
 func RequiredIf[T comparable](goField string, value T) Rule {
-	return &conditional[T]{other: goField, value: value}
-}
-
-type conditional[T comparable] struct {
-	other string
-	value T
-}
-
-func (*conditional[T]) Rule() string   { return "required_if" }
-func (*conditional[T]) Implicit() bool { return true }
-
-func (c *conditional[T]) Validate(ctx context.Context, f Field) error {
-	other, ok := f.Other(c.other)
-	if !ok {
-		return nil
+	return &rule{
+		name:     "required_if",
+		implicit: true,
+		template: "required",
+		passes: func(_ context.Context, f Field) bool {
+			other, ok := f.Other(goField)
+			if !ok {
+				return true
+			}
+			v, match := coerceComparable[T](other)
+			return !(match && v == value && f.Empty)
+		},
 	}
-	if v, match := other.(T); match && v == c.value && f.Empty {
-		return Required.Validate(ctx, f)
-	}
-	return nil
 }
 
-// Bail stops validating its field after the first failure, so later rules
-// such as a database lookup do not run. Put it first, as in
-// FieldOf(&f.Title, Bail, Required, Max(255), UniqueTitle). Other fields
-// still validate.
-var Bail Rule = &rule{
-	name: "bail",
-	bail: true,
-}
-
-// sizeCheck builds Max, Min, Size or Len. Text measures its character
-// count; a number measures its value; a slice, array or map measures its len.
 func sizeCheck(kind string, n int, text bool) Rule {
 	return &rule{
 		name:     kind + "(" + strconv.Itoa(n) + ")",
 		repl:     map[string]string{kind: strconv.Itoa(n)},
 		sizeKind: kind,
 		textOnly: text,
-		passes: func(_ context.Context, f Field) bool {
-			return checkBound(f.Value, kind, n, text)
-		},
+		passes:   func(_ context.Context, f Field) bool { return checkBound(f.Value, kind, n, text) },
 	}
 }
 
-func checkBound(v any, kind string, n int, textOnly bool) bool {
-	if s, ok := asString(v); ok {
-		c := utf8.RuneCountInString(s)
-		return cmpInt(c, kind, n)
-	}
-	if textOnly {
-		return false
-	}
-	rv := reflect.ValueOf(v)
-	if !rv.IsValid() {
-		return false
-	}
-	switch rv.Kind() {
-	case reflect.Slice, reflect.Array, reflect.Map:
-		return cmpInt(rv.Len(), kind, n)
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		return cmpInt64(rv.Int(), kind, int64(n))
-	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		return cmpUint64(rv.Uint(), kind, n)
-	case reflect.Float32, reflect.Float64:
-		return cmpFloat(rv.Float(), kind, float64(n))
-	}
-	return false
-}
-
-func cmpInt(got int, kind string, bound int) bool {
-	return cmpInt64(int64(got), kind, int64(bound))
-}
-
-func cmpInt64(got int64, kind string, bound int64) bool {
-	switch kind {
-	case "max":
-		return got <= bound
-	case "min":
-		return got >= bound
-	default:
-		return got == bound
-	}
-}
-
-func cmpUint64(got uint64, kind string, bound int) bool {
-	switch kind {
-	case "max":
-		return bound >= 0 && got <= uint64(bound)
-	case "min":
-		return bound <= 0 || got >= uint64(bound)
-	default:
-		return bound >= 0 && got == uint64(bound)
-	}
-}
-
-func cmpFloat(got float64, kind string, bound float64) bool {
-	switch kind {
-	case "max":
-		return got <= bound
-	case "min":
-		return got >= bound
-	default:
-		return got == bound
-	}
-}
-
-// Max fails text longer than n characters, a number greater than n, or a
-// collection with more than n items.
-func Max(n int) Rule { return sizeCheck("max", n, false) }
-
-// Min fails text shorter than n characters, a number less than n, or a
-// collection with fewer than n items.
-func Min(n int) Rule { return sizeCheck("min", n, false) }
-
-// Size requires exactly n characters, a number equal to n, or a collection of
-// len n.
-func Size(n int) Rule { return sizeCheck("size", n, false) }
-
-// Len requires exactly n characters. It accepts only text, so Len[Name](50)
-// states that the field is a string.
+func Max(n int) Rule            { return sizeCheck("max", n, false) }
+func Min(n int) Rule            { return sizeCheck("min", n, false) }
+func Size(n int) Rule           { return sizeCheck("size", n, false) }
 func Len[T ~string](n int) Rule { return sizeCheck("size", n, true) }
 
-// Between requires text of min to max characters, a number from min to max,
-// or a collection of len min to max.
 func Between(min, max int) Rule {
 	return &rule{
 		name:     "between(" + strconv.Itoa(min) + "," + strconv.Itoa(max) + ")",
@@ -226,7 +126,60 @@ func Between(min, max int) Rule {
 	}
 }
 
-// textRule builds a rule that checks text; a non-text field fails it.
+func checkBound(v any, kind string, n int, textOnly bool) bool {
+	if s, ok := asString(v); ok {
+		return cmpBound(int64(utf8.RuneCountInString(s)), kind, int64(n))
+	}
+	if textOnly {
+		return false
+	}
+	rv := reflect.ValueOf(v)
+	if !rv.IsValid() {
+		return false
+	}
+	switch rv.Kind() {
+	case reflect.Slice, reflect.Array, reflect.Map:
+		return cmpBound(int64(rv.Len()), kind, int64(n))
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		return cmpBound(rv.Int(), kind, int64(n))
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		got := rv.Uint()
+		switch kind {
+		case "max":
+			return n >= 0 && got <= uint64(n)
+		case "min":
+			return n <= 0 || got >= uint64(n)
+		default:
+			return n >= 0 && got == uint64(n)
+		}
+	case reflect.Float32, reflect.Float64:
+		got := rv.Float()
+		if math.IsNaN(got) {
+			return false
+		}
+		switch kind {
+		case "max":
+			return got <= float64(n)
+		case "min":
+			return got >= float64(n)
+		default:
+			return got == float64(n)
+		}
+	}
+	return false
+}
+
+func cmpBound(got int64, kind string, bound int64) bool {
+	switch kind {
+	case "max":
+		return got <= bound
+	case "min":
+		return got >= bound
+	default:
+		return got == bound
+	}
+}
+
 func textRule(name string, passes func(s string) bool) Rule {
 	return &rule{
 		name: name,
@@ -237,54 +190,75 @@ func textRule(name string, passes func(s string) bool) Rule {
 	}
 }
 
-// Email requires a valid email address.
-var Email = textRule("email", func(s string) bool {
-	at := strings.LastIndexByte(s, '@')
-	return at > 0 && at < len(s)-1 && !strings.ContainsAny(s, " \t\r\n,;\"<>") &&
-		strings.Contains(s[at+1:], ".") && !strings.HasPrefix(s[at+1:], ".") && !strings.HasSuffix(s[at+1:], ".")
-})
+var Email = textRule("email", isValidEmail)
 
-// URL requires an absolute URL with an http, https or ftp scheme.
-var URL = textRule("url", func(s string) bool {
-	u, err := url.Parse(s)
-	return err == nil && u.Host != "" && (u.Scheme == "http" || u.Scheme == "https" || u.Scheme == "ftp")
-})
-
-// UUID requires a canonical 8-4-4-4-12 hexadecimal UUID.
-var UUID = textRule("uuid", func(s string) bool {
-	parts := strings.Split(s, "-")
-	if len(parts) != 5 || len(parts[0]) != 8 || len(parts[1]) != 4 || len(parts[2]) != 4 || len(parts[3]) != 4 || len(parts[4]) != 12 {
+func isValidEmail(s string) bool {
+	if strings.ContainsAny(s, " \t\r\n,;\"<>") {
 		return false
 	}
-	for _, p := range parts {
-		for _, c := range p {
-			if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F') {
-				return false
-			}
+	at := strings.LastIndexByte(s, '@')
+	if at <= 0 || at >= len(s)-1 {
+		return false
+	}
+	domain := s[at+1:]
+	if !strings.Contains(domain, ".") || strings.HasPrefix(domain, ".") || strings.HasSuffix(domain, ".") || strings.Contains(domain, "..") {
+		return false
+	}
+	addr, err := mail.ParseAddress(s)
+	return err == nil && addr.Address == s
+}
+
+var URL = textRule("url", func(s string) bool {
+	if strings.ContainsAny(s, " \t\r\n") {
+		return false
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Hostname() == "" {
+		return false
+	}
+	if u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "ftp" {
+		return false
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n < 1 || n > 65535 {
+			return false
 		}
 	}
 	return true
 })
 
-// Alpha requires only letters.
+var UUID = textRule("uuid", func(s string) bool {
+	if len(s) != 36 || s[8] != '-' || s[13] != '-' || s[18] != '-' || s[23] != '-' {
+		return false
+	}
+	for i := range len(s) {
+		if i == 8 || i == 13 || i == 18 || i == 23 {
+			continue
+		}
+		c := s[i]
+		if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F') {
+			return false
+		}
+	}
+	return true
+})
+
 var Alpha = textRule("alpha", func(s string) bool {
 	return strings.IndexFunc(s, func(r rune) bool { return !unicode.IsLetter(r) }) < 0
 })
 
-// AlphaNum requires only letters and digits.
 var AlphaNum = textRule("alpha_num", func(s string) bool {
 	return strings.IndexFunc(s, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) }) < 0
 })
 
-// Numeric requires a number: text made of digits and at most one decimal
-// point, or a numeric Go value.
 var Numeric Rule = &rule{
 	name: "numeric",
 	passes: func(_ context.Context, f Field) bool {
 		if s, ok := asString(f.Value); ok {
 			digits, dots := 0, 0
-			for _, c := range s {
-				switch {
+			for i := range len(s) {
+				switch c := s[i]; {
 				case c >= '0' && c <= '9':
 					digits++
 				case c == '.':
@@ -298,36 +272,29 @@ var Numeric Rule = &rule{
 		rv := reflect.ValueOf(f.Value)
 		switch rv.Kind() {
 		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
-			reflect.Float32, reflect.Float64:
+			reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
 			return true
+		case reflect.Float32, reflect.Float64:
+			v := rv.Float()
+			return !math.IsNaN(v) && !math.IsInf(v, 0)
 		}
 		return false
 	},
 }
 
-// Boolean requires a bool field. Binding already rejects other JSON types,
-// so the rule documents intent.
 var Boolean Rule = &rule{
-	name: "boolean",
-	passes: func(_ context.Context, f Field) bool {
-		_, ok := f.Value.(bool)
-		return ok
-	},
+	name:   "boolean",
+	passes: func(_ context.Context, f Field) bool { _, ok := f.Value.(bool); return ok },
 }
 
-// List requires a list field: a slice or an array. Binding already rejects a
-// JSON object or scalar for a slice field, so the rule documents intent.
 var List Rule = &rule{
 	name: "list",
 	passes: func(_ context.Context, f Field) bool {
 		rv := reflect.ValueOf(f.Value)
-		return rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array
+		return rv.IsValid() && (rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array)
 	},
 }
 
-// Digits requires exactly n digits. For an integer field it requires n
-// digits in the number's non-negative decimal form.
 func Digits(n int) Rule {
 	return &rule{
 		name:     "digits(" + strconv.Itoa(n) + ")",
@@ -339,11 +306,9 @@ func Digits(n int) Rule {
 				rv := reflect.ValueOf(f.Value)
 				switch rv.Kind() {
 				case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-					v := rv.Int()
-					if v < 0 {
-						return false
+					if v := rv.Int(); v >= 0 {
+						s, ok = strconv.FormatInt(v, 10), true
 					}
-					s, ok = strconv.FormatInt(v, 10), true
 				case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
 					s, ok = strconv.FormatUint(rv.Uint(), 10), true
 				}
@@ -351,8 +316,8 @@ func Digits(n int) Rule {
 			if !ok || len(s) != n {
 				return false
 			}
-			for _, c := range s {
-				if c < '0' || c > '9' {
+			for i := range len(s) {
+				if s[i] < '0' || s[i] > '9' {
 					return false
 				}
 			}
@@ -361,74 +326,49 @@ func Digits(n int) Rule {
 	}
 }
 
-// InValues requires the value to be one of allowed. Pass the form field's type.
-func InValues[T comparable](allowed ...T) Rule { return &inRule[T]{values: allowed} }
+func InValues[T comparable](allowed ...T) Rule   { return newInRule(allowed, false) }
+func NotInValues[T comparable](banned ...T) Rule { return newInRule(banned, true) }
 
-// NotInValues requires the value to be none of disallowed.
-func NotInValues[T comparable](disallowed ...T) Rule {
-	return &inRule[T]{values: disallowed, negate: true}
-}
-
-type inRule[T comparable] struct {
-	values []T
-	negate bool
-}
-
-func (r *inRule[T]) Rule() string { return "in" }
-
-func (r *inRule[T]) Validate(_ context.Context, f Field) error {
-	v, ok := f.Value.(T)
-	if !ok {
-		return fail("in")
+func newInRule[T comparable](vals []T, negate bool) Rule {
+	list := slices.Clone(vals)
+	return &rule{
+		name: "in",
+		passes: func(_ context.Context, f Field) bool {
+			v, ok := coerceComparable[T](f.Value)
+			return ok && slices.Contains(list, v) != negate
+		},
 	}
-	if slices.Contains(r.values, v) == r.negate {
-		return fail("in")
-	}
-	return nil
 }
 
-// IP requires an IPv4 or IPv6 address.
 var IP = textRule("ip", func(s string) bool { return net.ParseIP(s) != nil })
-
-// IPV4 requires an IPv4 address.
 var IPV4 = textRule("ipv4", func(s string) bool {
 	ip := net.ParseIP(s)
 	return ip != nil && ip.To4() != nil && !strings.Contains(s, ":")
 })
-
-// Date requires a YYYY-MM-DD calendar date.
 var Date = textRule("date", func(s string) bool {
 	_, err := time.Parse("2006-01-02", s)
 	return err == nil
 })
-
-// DateTime requires an RFC 3339 timestamp such as 2026-12-05T10:30:00Z.
 var DateTime = textRule("date_time", func(s string) bool {
 	_, err := time.Parse(time.RFC3339, s)
 	return err == nil && strings.Contains(s, "T")
 })
 
-// Regexp requires text matching re; msg is the message on failure.
 func Regexp(re *regexp.Regexp, msg string) Rule {
-	return &regexpRule{re: re, msg: msg}
+	return Func(func(_ context.Context, v any) error {
+		if s, ok := asString(v); ok && re != nil && re.MatchString(s) {
+			return nil
+		}
+		if msg != "" {
+			return &Failure{Rule: "regexp", Message: msg}
+		}
+		return &Failure{Rule: "regexp", Message: lookup(messages, "regexp")}
+	})
 }
 
-type regexpRule struct {
-	re  *regexp.Regexp
-	msg string
-}
-
-func (r *regexpRule) Rule() string { return "regexp" }
-
-func (r *regexpRule) Validate(_ context.Context, f Field) error {
-	if s, ok := asString(f.Value); ok && r.re.MatchString(s) {
-		return nil
-	}
-	if r.msg != "" {
-		return &Failure{Rule: "regexp", Message: r.msg}
-	}
-	return fail("regexp")
-}
+func Contains(s string) Rule   { return textWith("contains", s, strings.Contains) }
+func StartsWith(s string) Rule { return textWith("starts_with", s, strings.HasPrefix) }
+func EndsWith(s string) Rule   { return textWith("ends_with", s, strings.HasSuffix) }
 
 func textWith(name, s string, passes func(v, s string) bool) Rule {
 	return &rule{
@@ -442,75 +382,47 @@ func textWith(name, s string, passes func(v, s string) bool) Rule {
 	}
 }
 
-// Contains requires text to contain s.
-func Contains(s string) Rule { return textWith("contains", s, strings.Contains) }
-
-// StartsWith requires text to start with s.
-func StartsWith(s string) Rule { return textWith("starts_with", s, strings.HasPrefix) }
-
-// EndsWith requires text to end with s.
-func EndsWith(s string) Rule { return textWith("ends_with", s, strings.HasSuffix) }
-
-// Same requires the value to equal the value of the form field named by
-// goField (its Go name), such as a password confirmation. The message shows
-// :other as that field's JSON name.
-func Same[T comparable](goField string) Rule { return &sameRule[T]{field: goField} }
+func Same[T comparable](goField string) Rule {
+	return &sameRule[T]{field: goField}
+}
 
 type sameRule[T comparable] struct{ field string }
 
-func (r *sameRule[T]) Rule() string { return "same" }
+func (*sameRule[T]) Rule() string { return "same" }
 
 func (r *sameRule[T]) Validate(_ context.Context, f Field) error {
-	other, ok := f.Other(r.field)
-	if ok {
-		if v, match := other.(T); match && f.Value == any(v) {
+	if other, ok := f.Other(r.field); ok {
+		ov, ok1 := coerceComparable[T](other)
+		fv, ok2 := coerceComparable[T](f.Value)
+		if ok1 && ok2 && ov == fv {
 			return nil
 		}
 	}
-	return failWith("same", map[string]string{"other": otherName(f, r.field)})
-}
-
-func otherName(f Field, goName string) string {
+	other := r.field
 	if f.form.IsValid() {
-		if sf, ok := f.form.Type().FieldByName(goName); ok && sf.IsExported() {
-			for _, m := range fieldsOf(f.form.Type()) {
-				if slices.Equal(m.index, sf.Index) {
-					return m.name
-				}
-			}
+		if m := planFor(f.form.Type()).byGo[r.field]; m != nil {
+			other = m.name
 		}
 	}
-	return goName
+	return &Failure{Rule: "same", Message: lookup(messages, "same"), Replace: map[string]string{"other": other}}
 }
 
-// EachOf applies rules to every element of a list field. Put Bail first to
-// stop after the first failing element: EachOf(Bail, Max(10)).
-func EachOf(rules ...Rule) Rule {
-	return &eachRule{rules: slices.Clone(rules)}
-}
+func EachOf(rules ...Rule) Rule { return &eachRule{rules: slices.Clone(rules)} }
 
 type eachRule struct{ rules []Rule }
 
-func (r *eachRule) Rule() string { return "each" }
+func (*eachRule) Rule() string { return "each" }
 
 func (r *eachRule) Validate(ctx context.Context, f Field) error {
 	rv := reflect.ValueOf(f.Value)
-	if rv.Kind() != reflect.Slice && rv.Kind() != reflect.Array {
-		return fail("list")
+	if !rv.IsValid() || (rv.Kind() != reflect.Slice && rv.Kind() != reflect.Array) {
+		return &Failure{Rule: "list", Message: lookup(messages, "list")}
 	}
 	bail := len(r.rules) > 0 && isBail(r.rules[0])
 	var msgs []string
-	for i := 0; i < rv.Len(); i++ {
-		item := rv.Index(i)
-		val, empty := normalize(item)
-		elem := Field{
-			Name:         f.Name + "." + strconv.Itoa(i),
-			Value:        val,
-			Empty:        empty,
-			Present:      f.Present,
-			form:         f.form,
-			otherPresent: f.otherPresent,
-		}
+	for i := range rv.Len() {
+		val, empty := normalize(rv.Index(i))
+		elem := Field{Name: f.Name + "." + strconv.Itoa(i), Value: val, Empty: empty, Present: f.Present, form: f.form, otherPresent: f.otherPresent}
 		got, err := applyRules(ctx, elem, r.rules)
 		if err != nil {
 			return err
@@ -536,50 +448,37 @@ type elementMessages struct{ msgs []string }
 func (e *elementMessages) Error() string             { return strings.Join(e.msgs, " ") }
 func (e *elementMessages) ElementMessages() []string { return e.msgs }
 
-// When applies rule only when cond returns true for this request, such as
-// a feature check on ctx. A When around Required still runs on blank fields.
-func When(cond func(ctx context.Context) bool, rule Rule) Rule {
-	return &whenRule{cond: cond, rule: rule}
-}
+func When(cond func(ctx context.Context) bool, r Rule) Rule { return &whenRule{cond: cond, rule: r} }
 
 type whenRule struct {
 	cond func(context.Context) bool
 	rule Rule
 }
 
-func (r *whenRule) Rule() string { return "when(" + ruleName(r.rule) + ")" }
-
-func (r *whenRule) Implicit() bool {
-	return isImplicit(r.rule)
-}
-
+func (r *whenRule) Rule() string   { return "when(" + ruleName(r.rule) + ")" }
+func (r *whenRule) Implicit() bool { return isImplicit(r.rule) }
 func (r *whenRule) Validate(ctx context.Context, f Field) error {
-	if r.cond(ctx) && r.rule != nil {
+	if r.cond != nil && r.cond(ctx) && r.rule != nil {
 		return r.rule.Validate(ctx, f)
 	}
 	return nil
 }
 
-// Func runs fn as a custom rule. Return nil to pass, a *Failure or plain error
-// to report a field message (with ":attribute" and ":value" replaced), or an
-// *errs.Error / context error to abort validation and reach the caller.
 func Func(fn func(ctx context.Context, value any) error) Rule { return &funcRule{fn: fn} }
 
 type funcRule struct {
 	fn func(ctx context.Context, value any) error
 }
 
-func (r *funcRule) Rule() string { return "func" }
-
+func (*funcRule) Rule() string { return "func" }
 func (r *funcRule) Validate(ctx context.Context, f Field) error {
+	if r.fn == nil {
+		return nil
+	}
 	return r.fn(ctx, f.Value)
 }
 
-// WithMessage replaces a rule's failure message with msg while keeping any
-// placeholder replacements such as :min, :max or :other.
-func WithMessage(failed Rule, msg string) Rule {
-	return &messageRule{rule: failed, msg: msg}
-}
+func WithMessage(r Rule, msg string) Rule { return &messageRule{rule: r, msg: msg} }
 
 type messageRule struct {
 	rule Rule
@@ -590,6 +489,9 @@ func (r *messageRule) Rule() string   { return ruleName(r.rule) }
 func (r *messageRule) Implicit() bool { return isImplicit(r.rule) }
 
 func (r *messageRule) Validate(ctx context.Context, f Field) error {
+	if r.rule == nil {
+		return nil
+	}
 	err := r.rule.Validate(ctx, f)
 	if err == nil {
 		return nil
@@ -615,8 +517,6 @@ func ruleName(r Rule) string {
 	return reflect.TypeOf(r).String()
 }
 
-// applyRules runs rules over one field value. Bail, presence and blank
-// semantics live here so a field and an EachOf element behave the same.
 func applyRules(ctx context.Context, f Field, rules []Rule) ([]string, error) {
 	var msgs []string
 	bail := false
@@ -626,7 +526,7 @@ func applyRules(ctx context.Context, f Field, rules []Rule) ([]string, error) {
 			if !ok {
 				break
 			}
-			if !wr.cond(ctx) {
+			if wr.cond == nil || !wr.cond(ctx) {
 				r = nil
 				break
 			}
@@ -696,4 +596,17 @@ func asString(v any) (string, bool) {
 		return "", false
 	}
 	return rv.String(), true
+}
+
+func coerceComparable[T comparable](v any) (T, bool) {
+	if tv, ok := v.(T); ok {
+		return tv, true
+	}
+	var zero T
+	rv := reflect.ValueOf(v)
+	target := reflect.TypeFor[T]()
+	if rv.IsValid() && rv.Kind() == target.Kind() && rv.Type().ConvertibleTo(target) {
+		return rv.Convert(target).Interface().(T), true
+	}
+	return zero, false
 }

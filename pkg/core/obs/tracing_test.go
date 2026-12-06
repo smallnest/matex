@@ -2,6 +2,7 @@ package obs
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -324,5 +325,23 @@ func TestTraceSampler(t *testing.T) {
 	span2.End()
 	if got := len(rec2.Ended()); got != 1 {
 		t.Fatalf("sample ratio 1 recorded %d spans, want 1", got)
+	}
+}
+
+func BenchmarkLogDisabled(b *testing.B) {
+	_ = InitWithWriter("bench", "info", io.Discard)
+	ctx := WithTraceID(context.Background(), "req-bench-123")
+	b.ReportAllocs()
+	for b.Loop() {
+		Debug(ctx, "ignored debug message", "k", 123)
+	}
+}
+
+func BenchmarkLogInfo(b *testing.B) {
+	_ = InitWithWriter("bench", "info", io.Discard)
+	ctx := WithTraceID(context.Background(), "req-bench-123")
+	b.ReportAllocs()
+	for b.Loop() {
+		Info(ctx, "request handled", "code", 200)
 	}
 }

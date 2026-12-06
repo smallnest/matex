@@ -20,8 +20,8 @@
 //	err := pagination.DecodeCursor(r.URL.Query().Get("cursor"), &lastSeenAt, &lastSeenID)
 //	rows, err := d.QueryAll[User](ctx,
 //		`SELECT * FROM users
-//		 WHERE (created_at, id) < (?, ?) AND (created_at, id) > (?, ?)
-//		 ORDER BY created_at DESC, id DESC LIMIT ?`, ...)
+//		 WHERE (created_at, id) < (?, ?)
+//		 ORDER BY created_at DESC, id DESC LIMIT ?`, lastSeenAt, lastSeenID, limit)
 //
 // A cursor is opaque to the client: base64url of a JSON array, which is not
 // a security boundary — the values in it came from the client and must be
@@ -45,6 +45,7 @@ import (
 const (
 	DefaultPerPage = 20
 	MaxPerPage     = 100
+	maxCursorLen   = 4096
 )
 
 // Params is a page request: a 1-based page number and a page size.
@@ -107,6 +108,9 @@ type Page[T any] struct {
 // is the row count without LIMIT/OFFSET. An empty items is rendered as an
 // empty array, never null.
 func New[T any](items []T, total int64, p Params) Page[T] {
+	if p.Page < 1 {
+		p.Page = 1
+	}
 	if items == nil {
 		items = []T{}
 	}
@@ -163,6 +167,9 @@ func EncodeCursor(values ...any) (string, error) {
 func DecodeCursor(cursor string, targets ...any) error {
 	if cursor == "" {
 		return nil
+	}
+	if len(cursor) > maxCursorLen {
+		return fmt.Errorf("pagination: cursor exceeds %d bytes", maxCursorLen)
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(cursor)
 	if err != nil {

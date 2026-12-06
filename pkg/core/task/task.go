@@ -140,21 +140,24 @@ func First[T any](ctx context.Context, fns ...func(context.Context) (T, error)) 
 // with the name), never fn's own — a function that checks its context
 // promptly costs nothing more than the deadline. If the parent context is
 // cancelled first, that cancellation error is returned.
-func Timeout(ctx context.Context, d time.Duration, fn Func) error {
-	ctx, cancel := context.WithTimeout(ctx, d)
+func Timeout(parent context.Context, d time.Duration, fn Func) error {
+	ctx, cancel := context.WithTimeout(parent, d)
 	defer cancel()
 
 	done := make(chan error, 1)
 	go func() { done <- call(ctx, fn) }()
 	select {
 	case err := <-done:
-		if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if parent.Err() != nil && (err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+			return parent.Err()
+		}
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) && (err == nil || errors.Is(err, context.DeadlineExceeded)) {
 			return fmt.Errorf("task: timed out after %s: %w", d, context.DeadlineExceeded)
 		}
 		return err
 	case <-ctx.Done():
-		if errors.Is(ctx.Err(), context.Canceled) {
-			return ctx.Err()
+		if parent.Err() != nil {
+			return parent.Err()
 		}
 		return fmt.Errorf("task: timed out after %s: %w", d, context.DeadlineExceeded)
 	}

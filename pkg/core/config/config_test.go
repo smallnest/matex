@@ -206,3 +206,48 @@ func TestLoadMapCaseInsensitive(t *testing.T) {
 		t.Fatalf("demo: %#v", m["demo"])
 	}
 }
+
+func TestSkipsJSONIgnoredAndPreventsYAMLInjection(t *testing.T) {
+	t.Setenv("MATEX_TEST_INJECT", "ok\nadmin: true")
+	type cfg struct {
+		Name   string   `json:"name"`
+		Admin  bool     `json:"admin" default:"false"`
+		Client any      `json:"-"`
+		Big    uint64   `json:"big"`
+		List   []string `json:"list" env:"MATEX_EMPTY_LIST" optional:""`
+	}
+	t.Setenv("MATEX_EMPTY_LIST", "")
+	var c cfg
+	doc := []byte("name: ${MATEX_TEST_INJECT}\nbig: 18446744073709551615\n")
+	if err := Parse(doc, &c); err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if c.Admin {
+		t.Fatal("env var injected sibling YAML field admin: true")
+	}
+	if c.Name != "ok\nadmin: true" {
+		t.Fatalf("name = %q", c.Name)
+	}
+	if c.Big != ^uint64(0) {
+		t.Fatalf("big = %d, want MaxUint64", c.Big)
+	}
+	if len(c.List) != 0 {
+		t.Fatalf("empty env list = %v, want len 0", c.List)
+	}
+	raw, _ := parseRaw(doc)
+	if unk := UnknownKeys(raw, &c); len(unk) != 0 {
+		t.Fatalf("UnknownKeys = %v, want empty", unk)
+	}
+}
+
+func TestDashDefaultEnvSyntax(t *testing.T) {
+	var c struct {
+		Addr string `json:"addr"`
+	}
+	if err := Parse([]byte("addr: ${MATEX_NEVER_SET_VAR:-:9090}\n"), &c); err != nil {
+		t.Fatal(err)
+	}
+	if c.Addr != ":9090" {
+		t.Fatalf("addr = %q, want :9090", c.Addr)
+	}
+}

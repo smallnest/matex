@@ -3,11 +3,14 @@ package validate_test
 import (
 	"context"
 	"errors"
+	"math"
 	"net/http/httptest"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/smallnest/matex/pkg/core/errs"
 	"github.com/smallnest/matex/pkg/core/jsonx"
@@ -815,6 +818,106 @@ func TestRuleMatrix(t *testing.T) {
 		}
 		if got != tt.want {
 			t.Errorf("%T %v: got %q, want %q", tt.rule, tt.value, got, tt.want)
+		}
+	}
+}
+
+type noRulesQuery struct {
+	N  int       `query:"n"`
+	At time.Time `query:"at"`
+}
+
+type roleType string
+
+type phaseFEdgeForm struct {
+	Role     roleType          `json:"role"`
+	Primary  *Author           `json:"primary"`
+	Billing  *Author           `json:"billing"`
+	ItemsMap map[string]Item   `json:"items_map"`
+	Matrix   [][]Item          `json:"matrix"`
+	OptSub   Sometimes[Author] `json:"opt_sub"`
+	Val      string            `json:"val"`
+}
+
+func (f *phaseFEdgeForm) Rules() Rules {
+	return For(f,
+		FieldOf(&f.Role, InValues("admin", "user"), nil),
+		FieldOf(&f.Val, Func(func(_ context.Context, _ any) error { return errors.New("bad :attribute=:value") })),
+	)
+}
+
+func TestPhaseFEdgeCases(t *testing.T) {
+	// 1. Query without Rules() still returns parse errors & supports TextUnmarshaler.
+	if _, err := Query[noRulesQuery](httptest.NewRequest("GET", "/?n=abc", nil)); err == nil {
+		t.Fatal("Query without Rules should return parse error")
+	}
+	qok, err := Query[noRulesQuery](httptest.NewRequest("GET", "/?n=7&at=2026-12-06T10:00:00Z", nil))
+	if err != nil || qok.N != 7 || qok.At.IsZero() {
+		t.Fatalf("Query TextUnmarshaler = (%+v, %v)", qok, err)
+	}
+
+	// 2. Empty sub-param does not allocate *Owner pointer.
+	nestedQ, err := Query[Nested](httptest.NewRequest("GET", "/?title=ok&owner.id=", nil))
+	if err != nil {
+		t.Fatalf("empty owner.id query failed: %v", err)
+	}
+	if nestedQ.Owner != nil {
+		t.Fatalf("empty owner.id allocated Owner: %+v", nestedQ.Owner)
+	}
+
+	// 3. Slice quota (>1024 elements) rejected cleanly.
+	big := `{"title":"t","items":[` + strings.Repeat(`{"name":"a","price":1},`, 1025) + `{"name":"a","price":1}]}`
+	if _, err := BindJSON[Nested](strings.NewReader(big)); err == nil {
+		t.Fatal("expected slice quota error for >1024 elements")
+	}
+
+	// 4. DAG shared pointer backtracking checks both paths; map & [][] recursion; custom string type; :value.
+	shared := &Author{Email: "bad"}
+	f := phaseFEdgeForm{
+		Role:     roleType("guest"),
+		Primary:  shared,
+		Billing:  shared,
+		ItemsMap: map[string]Item{"k1": {Price: 0}},
+		Matrix:   [][]Item{{{Price: 0}}},
+		Val:      "xyz",
+	}
+	err = Validate(context.Background(), &f)
+	_, d := detailsOf(t, err)
+	for _, wantKey := range []string{"role", "primary.name", "billing.name", "items_map.k1.name", "matrix.0.0.name", "val"} {
+		if len(d[wantKey]) == 0 {
+			t.Errorf("missing error key %q in %v", wantKey, d)
+		}
+	}
+	if got := d["val"][0]; got != "bad val=xyz" {
+		t.Errorf(":value replacement = %q, want %q", got, "bad val=xyz")
+	}
+
+	// 5. Sometimes[Author] with JSON null + strict Numeric/Email/URL.
+	mustFail[phaseFEdgeForm](t, `{"role":"admin","opt_sub":null,"val":"x"}`, map[string][]string{
+		"opt_sub.name": {"The opt_sub.name field is required."},
+		"val":          {"bad val=x"},
+	})
+	if err := Numeric.Validate(context.Background(), Field{Name: "x", Value: math.NaN()}); err == nil {
+		t.Fatal("Numeric accepted NaN")
+	}
+	if err := Numeric.Validate(context.Background(), Field{Name: "x", Value: math.Inf(1)}); err == nil {
+		t.Fatal("Numeric accepted +Inf")
+	}
+	if err := Email.Validate(context.Background(), Field{Name: "e", Value: "a@b..com"}); err == nil {
+		t.Fatal("Email accepted consecutive dots")
+	}
+	if err := URL.Validate(context.Background(), Field{Name: "u", Value: "https://example.com:99999/x"}); err == nil {
+		t.Fatal("URL accepted invalid port")
+	}
+	_ = strconv.Itoa(0)
+}
+
+func BenchmarkBindValidate(b *testing.B) {
+	payload := `{"name":"Ann","email":"ann@example.com","password":"secret12","password_confirmation":"secret12","age":30,"terms":true,"avatar":"https://x.io/a.png","ref":"123e4567-e89b-12d3-a456-426614174000","homepage":"https://x.io","code":"0042","kind":"a","since":"2026-02-28","unknown1":{"nested":[1,2,3]},"unknown2":"skip"}`
+	b.ReportAllocs()
+	for b.Loop() {
+		if _, err := BindJSON[Account](strings.NewReader(payload)); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

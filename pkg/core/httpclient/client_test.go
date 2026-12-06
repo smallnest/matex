@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
@@ -20,6 +21,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"github.com/smallnest/matex/pkg/core/breaker"
+	"github.com/smallnest/matex/pkg/core/errs"
 	"github.com/smallnest/matex/pkg/core/obs"
 )
 
@@ -614,5 +616,54 @@ func TestUnseekableBodyNotRetriedAndLinesSendsBody(t *testing.T) {
 		Lines(func(l []byte) error { line = string(l); return nil })
 	if err != nil || line != `{"hi":"there"}` {
 		t.Fatalf("Lines body = %q, err = %v", line, err)
+	}
+}
+
+func TestHardenedRedirectsRawPathUTF8AndBreakerStreamAbort(t *testing.T) {
+	// 1. Resolve preserves %2F without double-unescaping.
+	c := New(Config{BaseURL: "https://api.example.com/v1"})
+	got, err := c.Resolve("/items/a%2Fb")
+	if err != nil || got != "https://api.example.com/v1/items/a%2Fb" {
+		t.Fatalf("Resolve(%q) = %q, %v", "/items/a%2Fb", got, err)
+	}
+
+	// 2. HTTPStatusCoder satisfies errs.Status cleanly.
+	var e errs.HTTPStatusCoder = &Error{Status: 429}
+	if e.HTTPStatus() != 429 {
+		t.Fatalf("HTTPStatus = %d, want 429", e.HTTPStatus())
+	}
+
+	// 3. UTF-8 rune-safe Error truncation.
+	utf8Err := (&Error{Method: "GET", Status: 500, Body: []byte(strings.Repeat("世", 120))}).Error()
+	if !utf8.ValidString(utf8Err) {
+		t.Fatalf("truncated Error() produced invalid UTF-8: %q", utf8Err)
+	}
+
+	// 4. Redirect HTTPS -> HTTP strips sensitive headers.
+	req, _ := http.NewRequest(http.MethodGet, "http://api.example.com/target", nil)
+	req.Header.Set("Authorization", "Bearer secret")
+	req.Header.Set("X-Api-Key", "k")
+	req.Header.Set("Cookie", "sid=1")
+	viaReq, _ := http.NewRequest(http.MethodGet, "https://api.example.com/start", nil)
+	if err := checkRedirect(req, []*http.Request{viaReq}); err != nil {
+		t.Fatal(err)
+	}
+	if req.Header.Get("Authorization") != "" || req.Header.Get("X-Api-Key") != "" || req.Header.Get("Cookie") != "" {
+		t.Fatalf("sensitive headers survived HTTPS->HTTP downgrade: %v", req.Header)
+	}
+
+	// 5. Caller aborting Lines does not trip circuit breaker.
+	b := breaker.New(breaker.Config{Failures: 1})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintln(w, "line1")
+	}))
+	t.Cleanup(srv.Close)
+	stopErr := errors.New("stop early")
+	if err := New(Config{BaseURL: srv.URL, Breaker: b}).Get(context.Background(), "/s").
+		Lines(func([]byte) error { return stopErr }); !errors.Is(err, stopErr) {
+		t.Fatalf("Lines err = %v, want stopErr", err)
+	}
+	if b.State() != breaker.StateClosed {
+		t.Fatalf("breaker state = %v after stream abort, want StateClosed", b.State())
 	}
 }

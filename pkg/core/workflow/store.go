@@ -2,14 +2,12 @@ package workflow
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
-	"slices"
-	"sync/atomic"
 	"time"
+
+	"github.com/smallnest/matex/pkg/core/id"
 )
 
 // Status is the lifecycle state of a run or journal entry.
@@ -72,8 +70,6 @@ type RunRecord struct {
 	Output     string // JSON of the Handle return value, once completed
 	Error      string
 	Key        string // StartOnce deduplication key, released when the run ends
-	Connection string // recorded from OnConnection; unused by the runner
-	Queue      string // recorded from OnQueue; unused by the runner
 	DueAt      time.Time
 	LockedTill time.Time
 	LeaseToken string
@@ -177,55 +173,16 @@ type Store interface {
 	Release(ctx context.Context, id, leaseToken string, o Outcome, dueAt, now time.Time) (bool, error)
 	Find(ctx context.Context, id string) (*RunRecord, error)
 	Entries(ctx context.Context, id string) ([]Entry, error)
+	EntriesFor(ctx context.Context, runIDs []string) (map[string][]Entry, error)
 	List(ctx context.Context, f Filter) ([]RunRecord, error)
-	ListDue(ctx context.Context, now time.Time) ([]RunRecord, error)
+	ListDue(ctx context.Context, now time.Time) ([]string, error)
 	Cancel(ctx context.Context, id, reason string, now time.Time) (bool, error)
 	Prune(ctx context.Context, before time.Time) (int, error)
 }
 
-var idSeq atomic.Uint64
+func runID(now time.Time) string { return id.NewCompactAt(now) }
 
-func runID(now time.Time) string {
-	var b [16]byte
-	_, _ = rand.Read(b[:])
-	ms := uint64(now.UnixMilli())
-	b[0] = byte(ms >> 40)
-	b[1] = byte(ms >> 32)
-	b[2] = byte(ms >> 24)
-	b[3] = byte(ms >> 16)
-	b[4] = byte(ms >> 8)
-	b[5] = byte(ms)
-	seq := idSeq.Add(1)
-	b[6] = 0x70 | byte((seq>>24)&0x0f)
-	b[7] = byte((seq >> 16) & 0xff)
-	b[8] = 0x80 | byte((seq>>10)&0x3f)
-	b[9] = byte((seq >> 2) & 0xff)
-	b[10] = (byte(seq&0x03) << 6) | (b[10] & 0x3f)
-	return hex.EncodeToString(b[:])
-}
-
-func newToken() string {
-	var b [16]byte
-	_, _ = rand.Read(b[:])
-	return hex.EncodeToString(b[:])
-}
-
-func dueRec(r RunRecord, now time.Time) bool {
-	if r.Status.Ended() {
-		return false
-	}
-	locked := !r.LockedTill.IsZero() && r.LockedTill.After(now)
-	switch r.Status {
-	case Pending, Sleeping:
-		return !locked && (r.DueAt.IsZero() || !r.DueAt.After(now))
-	case Waiting:
-		return !locked && !r.DueAt.IsZero() && !r.DueAt.After(now)
-	case Running:
-		return !r.LockedTill.IsZero() && !r.LockedTill.After(now)
-	default:
-		return false
-	}
-}
+func newToken() string { return id.NewCompact() }
 
 func (r *RunRecord) endRun(o Outcome, now time.Time) {
 	r.Status, r.Output, r.Error = o.Status, o.Output, o.Error
@@ -242,23 +199,8 @@ func (r *RunRecord) endRun(o Outcome, now time.Time) {
 	}
 }
 
-func (r *RunRecord) cancel(reason string, now time.Time) {
-	r.Status, r.Key = Cancelled, ""
-	r.DueAt, r.LockedTill, r.LeaseToken, r.FinishedAt, r.UpdatedAt = time.Time{}, time.Time{}, "", now, now
-	if r.Purge {
-		r.forget()
-	}
-	r.Error = reason
-}
-
 func (r *RunRecord) forget() {
 	r.Input, r.Output, r.Purged = "", "", true
-}
-
-func clearStepOutputs(entries []Entry) {
-	for i := range entries {
-		entries[i].Output = ""
-	}
 }
 
 func cloneAttrs(m map[string]string) map[string]string {
@@ -266,15 +208,6 @@ func cloneAttrs(m map[string]string) map[string]string {
 		return map[string]string{}
 	}
 	return maps.Clone(m)
-}
-
-func sortNewestFirst(runs []RunRecord) {
-	slices.SortFunc(runs, func(a, b RunRecord) int {
-		if c := b.CreatedAt.Compare(a.CreatedAt); c != 0 {
-			return c
-		}
-		return -slices.Compare([]string{a.ID}, []string{b.ID})
-	})
 }
 
 func wrapStoreErr(op string, err error) error {

@@ -3,8 +3,10 @@ package audit
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -65,7 +67,10 @@ func TestDetailAndFailureResult(t *testing.T) {
 func TestSetSinkRoutes(t *testing.T) {
 	buf := captureLogs(t)
 	var got []Event
-	rec := sinkFunc(func(_ context.Context, e Event) { got = append(got, e) })
+	rec := sinkFunc(func(_ context.Context, e Event) error {
+		got = append(got, e)
+		return nil
+	})
 	SetSink(rec)
 	t.Cleanup(func() { SetSink(nil) })
 
@@ -90,6 +95,46 @@ func TestSetSinkRoutes(t *testing.T) {
 	}
 }
 
-type sinkFunc func(context.Context, Event)
+type sinkFunc func(context.Context, Event) error
 
-func (f sinkFunc) Write(ctx context.Context, e Event) { f(ctx, e) }
+func (f sinkFunc) Write(ctx context.Context, e Event) error { return f(ctx, e) }
+
+func TestRecordSurfacesSinkErrorAndPreservesTraceID(t *testing.T) {
+	wantErr := errors.New("disk full")
+	var got Event
+	SetSink(sinkFunc(func(_ context.Context, e Event) error {
+		got = e
+		return wantErr
+	}))
+	t.Cleanup(func() { SetSink(nil) })
+
+	ctx := obs.WithTraceID(context.Background(), "ctx-trace")
+	err := Record(ctx, Event{TraceID: "explicit-trace", Actor: "a", Action: "x", Result: Success})
+	if !errors.Is(err, wantErr) {
+		t.Fatalf("Record err = %v, want %v", err, wantErr)
+	}
+	if got.TraceID != "explicit-trace" {
+		t.Fatalf("TraceID = %q, want explicit-trace preserved", got.TraceID)
+	}
+}
+
+func TestRecordConcurrentSetSink(t *testing.T) {
+	SetSink(sinkFunc(func(context.Context, Event) error { return nil }))
+	t.Cleanup(func() { SetSink(nil) })
+
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for range 50 {
+				if id%2 == 0 {
+					SetSink(sinkFunc(func(context.Context, Event) error { return nil }))
+				} else {
+					_ = Record(context.Background(), Event{Actor: "u", Action: "a", Result: Success})
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+}

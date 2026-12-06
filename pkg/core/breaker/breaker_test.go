@@ -258,3 +258,40 @@ func TestConcurrentUse(t *testing.T) {
 		t.Fatalf("state = %v; the threshold was never reached", b.State())
 	}
 }
+
+func TestHalfOpenPanicReleasesProbe(t *testing.T) {
+	b, cur := newTestBreaker(Config{Failures: 1, Successes: 1, Cooldown: time.Second})
+	_ = b.Do(context.Background(), func(context.Context) error { return errors.New("fail") })
+	if b.State() != StateOpen {
+		t.Fatalf("state = %v, want open", b.State())
+	}
+	*cur = cur.Add(2 * time.Second)
+
+	func() {
+		defer func() { _ = recover() }()
+		_ = b.Do(context.Background(), func(context.Context) error { panic("probe panic") })
+	}()
+	// Panic during probe counts as failure -> re-opens instead of staying deadlocked HalfOpen with probing=true.
+	*cur = cur.Add(2 * time.Second)
+	if err := b.Do(context.Background(), func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("subsequent probe after panic recovery failed: %v", err)
+	}
+	if b.State() != StateClosed {
+		t.Fatalf("state = %v, want closed", b.State())
+	}
+}
+
+func TestOnStateChangeDoesNotHoldLock(t *testing.T) {
+	var seen State
+	var b *Breaker
+	b, _ = newTestBreaker(Config{
+		Failures: 1,
+		OnStateChange: func(_, to State) {
+			seen = b.State()
+		},
+	})
+	_ = b.Do(context.Background(), func(context.Context) error { return errors.New("boom") })
+	if seen != StateOpen {
+		t.Fatalf("callback saw %v, want open without deadlocking", seen)
+	}
+}

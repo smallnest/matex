@@ -149,3 +149,47 @@ func TestEach(t *testing.T) {
 		t.Fatalf("seen = %v", seen)
 	}
 }
+
+func TestMapReturnsContextErrWhenCancelledEarly(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var ran atomic.Int32
+	out, err := Map(ctx, []int{1, 2, 3}, 2, func(_ context.Context, n int) (int, error) {
+		ran.Add(1)
+		return n, nil
+	})
+	if !errors.Is(err, context.Canceled) || out != nil {
+		t.Fatalf("Map on cancelled ctx = (%v, %v), want (nil, context.Canceled)", out, err)
+	}
+	if ran.Load() != 0 {
+		t.Fatalf("ran = %d, want 0", ran.Load())
+	}
+}
+
+func TestGroupSkipsQueuedWorkOnCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	var g Group
+	g.WithContext(ctx)
+	g.SetLimit(1)
+
+	started := make(chan struct{})
+	var secondRan atomic.Bool
+	g.Go(func(c context.Context) error {
+		close(started)
+		<-c.Done()
+		return nil
+	})
+	<-started
+	g.Go(func(context.Context) error {
+		secondRan.Store(true)
+		return nil
+	})
+	cancel()
+	err := g.Wait()
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Wait = %v, want context.Canceled", err)
+	}
+	if secondRan.Load() {
+		t.Fatal("queued function ran after group cancellation")
+	}
+}

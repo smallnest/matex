@@ -1,23 +1,23 @@
-// Package cron runs scheduled jobs in a deployment with more than one
-// replica, without running each job once per replica.
+// Package cron runs scheduled jobs in a deployment with more than one replica,
+// without running each job once per replica.
 //
-// Every instance ticks. Before a job runs, the instance tries to take a
-// redis lock named after the job: the one that gets it runs the job, the
-// others skip that slot. With no redis configured (a single replica, a test)
-// jobs simply run — which is the right behaviour for one process and the
-// wrong one for a fleet.
+// Every instance ticks. Before a job runs, the instance tries to take a redis
+// lock named after the job: the one that gets it runs the job, the others skip
+// that slot. With no redis configured (a single replica, a test) jobs simply
+// run — which is the right behaviour for one process and the wrong one for a
+// fleet.
 //
 // A job is scheduled exactly one of three ways:
 //
 //   - Interval: a fixed cadence, e.g. every 5 minutes.
 //
-//   - Schedule: a cron expression, e.g. "0 9 * * *" — the standard 5-field
-//     syntax plus descriptors such as "@every 5m" or "@daily". Times follow
-//     the scheduler's local timezone, like host cron.
+//   - Schedule: a cron expression, e.g. "0 9 * * *" — the standard 5-field syntax
+//     plus descriptors such as "@every 5m" or "@daily". Times follow the
+//     scheduler's local timezone, like host cron.
 //
 //   - At or Delay: a one-shot run, at an absolute time or a delay after the
-//     scheduler starts. A one-shot runs at most once: its claim never
-//     expires, so a replica waking late cannot re-run it.
+//     scheduler starts. A one-shot runs at most once: its claim uses a bounded
+//     24h TTL so a replica waking late cannot re-run it without leaking keys forever.
 //
 //     rc, _ := env.Redis()
 //     sched := cron.New(cron.Config{Redis: rc, Timeout: time.Minute})
@@ -26,11 +26,13 @@
 //     cron.Job{Name: "daily-report", Schedule: "0 9 * * *", Run: s.dailyReport},
 //     cron.Job{Name: "notify", Delay: 10 * time.Minute, Run: s.notify},
 //     )
-//     env.Block("cron", sched.Run)   // verticle drives it and stops it on shutdown
+//     env.Block("cron", sched.Run) // verticle drives it and stops it on shutdown
 package cron
 
 import (
 	"context"
+	"fmt"
+	"runtime/debug"
 	"strconv"
 	"sync"
 	"time"
@@ -41,8 +43,33 @@ import (
 	"github.com/smallnest/matex/pkg/core/redis"
 )
 
-// Job is one scheduled task. Exactly one of Interval, Schedule, At or Delay
-// must be set; Add panics otherwise.
+const oneShotClaimTTL = 24 * time.Hour
+
+// Config configures a Scheduler.
+type Config struct {
+	// Redis enables leader election across instances. nil runs every job in
+	// this process unconditionally.
+	Redis *redis.Client
+	// Prefix namespaces the lock keys.
+	Prefix string
+	// Timeout bounds a single run. Zero means the run is bounded only by the
+	// scheduler's context.
+	Timeout time.Duration
+}
+
+func (c Config) withDefaults() Config {
+	if c.Prefix == "" {
+		c.Prefix = "cron:"
+	}
+	return c
+}
+
+var cronParser = robfig.NewParser(
+	robfig.Minute | robfig.Hour | robfig.Dom | robfig.Month | robfig.Dow | robfig.Descriptor,
+)
+
+// Job is one scheduled task. Exactly one of Interval, Schedule, At or Delay must
+// be set; Add panics otherwise.
 type Job struct {
 	// Name identifies the job: it is the lock key and the log field, so keep
 	// it stable and unique across the service.
@@ -70,74 +97,11 @@ type Job struct {
 	// Run does the work. ctx is cancelled when the scheduler shuts down.
 	Run func(ctx context.Context) error
 
-	// schedule is the parsed form of Schedule, filled in by Add. It stays
-	// unexported so robfig/cron is an internal detail of this package.
-	schedule nextCron
+	schedule robfig.Schedule
 }
 
-// nextCron returns the next fire time strictly after t.
-type nextCron interface{ Next(time.Time) time.Time }
-
-// Config configures a Scheduler.
-type Config struct {
-	// Redis enables leader election across instances. nil runs every job in
-	// this process unconditionally.
-	Redis *redis.Client
-	// Prefix namespaces the lock keys.
-	Prefix string
-	// Timeout bounds a single run. Zero means the run is bounded only by the
-	// scheduler's context.
-	Timeout time.Duration
-}
-
-func (c Config) withDefaults() Config {
-	if c.Prefix == "" {
-		c.Prefix = "cron:"
-	}
-	return c
-}
-
-// Scheduler runs a set of jobs.
-type Scheduler struct {
-	cfg  Config
-	jobs []Job
-}
-
-// New creates a scheduler.
-func New(cfg Config) *Scheduler {
-	return &Scheduler{cfg: cfg.withDefaults()}
-}
-
-// Add registers jobs. It panics on an invalid job — a misconfigured
-// scheduler should fail at startup, not silently skip work for weeks.
-func (s *Scheduler) Add(jobs ...Job) {
-	for _, j := range jobs {
-		switch {
-		case j.Name == "":
-			panic("cron: job name is required")
-		case j.Run == nil:
-			panic("cron: job " + j.Name + " needs a Run function")
-		}
-		if n := j.schedules(); n != 1 {
-			panic("cron: job " + j.Name + " needs exactly one of Interval, Schedule, At, Delay")
-		}
-		if j.RunOnStart && (j.Schedule != "" || !j.At.IsZero() || j.Delay > 0) {
-			panic("cron: job " + j.Name + ": RunOnStart applies to Interval jobs only")
-		}
-		if j.Schedule != "" {
-			parsed, err := robfig.ParseStandard(j.Schedule)
-			if err != nil {
-				panic("cron: job " + j.Name + ": bad schedule " + strconv.Quote(j.Schedule) + ": " + err.Error())
-			}
-			j.schedule = parsed
-		}
-		s.jobs = append(s.jobs, j)
-	}
-}
-
-// schedules counts how many of the four schedule fields are set.
 func (j Job) schedules() int {
-	n := 0
+	var n int
 	if j.Interval > 0 {
 		n++
 	}
@@ -153,6 +117,55 @@ func (j Job) schedules() int {
 	return n
 }
 
+// Scheduler runs a set of jobs.
+type Scheduler struct {
+	cfg  Config
+	jobs []Job
+}
+
+// New creates a scheduler.
+func New(cfg Config) *Scheduler {
+	return &Scheduler{cfg: cfg.withDefaults()}
+}
+
+// Add registers jobs. It panics on an invalid job — a misconfigured scheduler
+// should fail at startup, not silently skip work for weeks.
+func (s *Scheduler) Add(jobs ...Job) {
+	seen := make(map[string]struct{}, len(s.jobs)+len(jobs))
+	for _, existing := range s.jobs {
+		seen[existing.Name] = struct{}{}
+	}
+	for _, j := range jobs {
+		if j.Name == "" {
+			panic("cron: job Name is required")
+		}
+		if _, dup := seen[j.Name]; dup {
+			panic(fmt.Sprintf("cron: duplicate job Name %q", j.Name))
+		}
+		seen[j.Name] = struct{}{}
+		if j.Run == nil {
+			panic(fmt.Sprintf("cron: job %q Run is required", j.Name))
+		}
+		if j.Interval < 0 || j.Delay < 0 {
+			panic(fmt.Sprintf("cron: job %q has negative duration", j.Name))
+		}
+		if j.schedules() != 1 {
+			panic(fmt.Sprintf("cron: job %q must set exactly one of Interval, Schedule, At or Delay", j.Name))
+		}
+		if j.RunOnStart && j.Interval == 0 {
+			panic(fmt.Sprintf("cron: job %q RunOnStart applies to Interval jobs only", j.Name))
+		}
+		if j.Schedule != "" {
+			sched, err := cronParser.Parse(j.Schedule)
+			if err != nil {
+				panic(fmt.Sprintf("cron: job %q invalid Schedule %q: %v", j.Name, j.Schedule, err))
+			}
+			j.schedule = sched
+		}
+		s.jobs = append(s.jobs, j)
+	}
+}
+
 // Jobs returns the registered jobs.
 func (s *Scheduler) Jobs() []Job { return s.jobs }
 
@@ -162,97 +175,116 @@ func (s *Scheduler) Jobs() []Job { return s.jobs }
 func (s *Scheduler) Run(ctx context.Context) error {
 	var wg sync.WaitGroup
 	for _, j := range s.jobs {
-		wg.Add(1)
-		go func(j Job) {
-			defer wg.Done()
+		wg.Go(func() {
 			s.loop(ctx, j)
-		}(j)
+		})
 	}
 	<-ctx.Done()
 	wg.Wait()
 	return nil
 }
 
-// loop dispatches a job to the loop of its schedule kind.
 func (s *Scheduler) loop(ctx context.Context, j Job) {
 	switch {
-	case j.Schedule != "":
-		s.loopCron(ctx, j)
-	case !j.At.IsZero() || j.Delay > 0:
-		s.loopOnce(ctx, j)
-	default:
+	case j.Interval > 0:
 		s.loopInterval(ctx, j)
+	case j.schedule != nil:
+		s.loopCron(ctx, j)
+	default:
+		s.loopOnce(ctx, j)
 	}
 }
 
-// loopInterval ticks one interval job.
 func (s *Scheduler) loopInterval(ctx context.Context, j Job) {
 	if j.RunOnStart {
 		s.runOnce(ctx, j, j.Interval)
 	}
-	t := time.NewTicker(j.Interval)
-	defer t.Stop()
+	ticker := time.NewTicker(j.Interval)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-t.C:
+		case <-ticker.C:
 			s.runOnce(ctx, j, j.Interval)
 		}
 	}
 }
 
-// loopCron fires one cron job at each scheduled time. The claim covers the
-// whole slot (until the next fire), so offset replicas cannot run the same
-// slot twice — the same contract as loopInterval.
 func (s *Scheduler) loopCron(ctx context.Context, j Job) {
+	timer := time.NewTimer(0)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	defer timer.Stop()
+
 	for {
-		fire := j.schedule.Next(time.Now())
-		t := time.NewTimer(time.Until(fire))
+		now := time.Now()
+		fire := j.schedule.Next(now)
+		if fire.IsZero() {
+			obs.Error(ctx, "cron schedule returned zero next time", "job", j.Name)
+			return
+		}
+		wait := fire.Sub(now)
+		if wait < 0 {
+			wait = 0
+		}
+		timer.Reset(wait)
 		select {
 		case <-ctx.Done():
-			t.Stop()
 			return
-		case <-t.C:
-			s.runOnce(ctx, j, j.schedule.Next(fire).Sub(fire))
+		case <-timer.C:
 		}
+
+		next := j.schedule.Next(fire)
+		hold := next.Sub(fire)
+		if hold <= 0 {
+			hold = time.Minute
+		}
+		slotKey := s.cfg.Prefix + j.Name + ":" + strconv.FormatInt(fire.UnixNano(), 10)
+		s.runSlot(ctx, j, hold, slotKey)
 	}
 }
 
-// loopOnce runs a one-shot job at its fire time and stops. The claim never
-// expires (hold 0), so the job runs at most once across the fleet: a replica
-// that wakes late — or a failed run — cannot re-trigger it.
 func (s *Scheduler) loopOnce(ctx context.Context, j Job) {
-	fire := j.At
-	if j.Delay > 0 {
-		fire = time.Now().Add(j.Delay)
+	wait := j.Delay
+	if !j.At.IsZero() {
+		wait = time.Until(j.At)
 	}
-	t := time.NewTimer(time.Until(fire))
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-	case <-t.C:
-		s.runOnce(ctx, j, 0)
+	if wait > 0 {
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
 	}
+	s.runOnce(ctx, j, 0)
 }
 
-// runOnce claims the job's slot and, if it wins, runs it. hold bounds the
-// claim; zero means it never expires (used by one-shot jobs, which must run
-// at most once).
 func (s *Scheduler) runOnce(ctx context.Context, j Job, hold time.Duration) {
+	s.runSlot(ctx, j, hold, s.cfg.Prefix+j.Name)
+}
+
+func (s *Scheduler) runSlot(ctx context.Context, j Job, hold time.Duration, key string) {
 	if s.cfg.Redis != nil {
-		// The claim is held for a whole slot and then expires on its own.
-		// Releasing it when the work finishes would defeat the point: two
-		// instances tick on offset clocks, so a slot freed early is a slot
-		// the other instance will happily take, and the job runs once per
-		// replica after all.
-		claimed, err := s.cfg.Redis.Claim(ctx, s.cfg.Prefix+j.Name, hold)
+		ttl := hold
+		if ttl <= 0 {
+			ttl = oneShotClaimTTL
+		}
+		claimCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		ok, err := s.cfg.Redis.Claim(claimCtx, key, ttl)
+		cancel()
 		if err != nil {
-			obs.Warn(ctx, "cron: leader claim unavailable, skipping this tick", "job", j.Name, "err", err)
+			obs.Error(ctx, "cron lock failed", "job", j.Name, "err", err)
 			return
 		}
-		if !claimed {
-			return // another instance owns this slot
+		if !ok {
+			return
 		}
 	}
 
@@ -263,12 +295,12 @@ func (s *Scheduler) runOnce(ctx context.Context, j Job, hold time.Duration) {
 		defer cancel()
 	}
 
-	start := time.Now()
-	err := j.Run(runCtx)
-	dur := time.Since(start).Milliseconds()
-	if err != nil {
-		obs.Error(ctx, "cron job failed", "job", j.Name, "dur_ms", dur, "err", err)
-		return
+	defer func() {
+		if r := recover(); r != nil {
+			obs.Error(runCtx, "cron job panicked", "job", j.Name, "panic", r, "stack", string(debug.Stack()))
+		}
+	}()
+	if err := j.Run(runCtx); err != nil {
+		obs.Error(runCtx, "cron job failed", "job", j.Name, "err", err)
 	}
-	obs.Info(ctx, "cron job finished", "job", j.Name, "dur_ms", dur)
 }

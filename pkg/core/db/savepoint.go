@@ -5,104 +5,58 @@ import (
 	"database/sql"
 	"fmt"
 	"sync/atomic"
-	"time"
 )
 
-const savepointCleanupTimeout = 5 * time.Second
-
-// txOpener begins either a top-level pooled transaction or a nested savepoint.
-type txOpener interface {
-	openTx(ctx context.Context) (sqlTx, error)
-}
-
-// sqlTx is one level of transaction: a real transaction on a pooled
-// connection, or a savepoint inside one.
-type sqlTx interface {
-	txOpener
+type txHandle interface {
 	executor
-	Commit() error
-	Rollback() error
+	commit() error
+	rollback() error
 }
 
-type poolOpener struct{ db *sql.DB }
+type poolTx struct {
+	*sql.Tx
+}
 
-func (p poolOpener) openTx(ctx context.Context) (sqlTx, error) {
-	tx, err := p.db.BeginTx(ctx, nil)
-	if err != nil {
+func (p poolTx) commit() error   { return p.Tx.Commit() }
+func (p poolTx) rollback() error { return p.Tx.Rollback() }
+
+type savepointTx struct {
+	tx   txHandle
+	name string
+}
+
+var savepointSeq atomic.Uint64
+
+func beginSavepoint(ctx context.Context, parent txHandle) (*savepointTx, error) {
+	name := fmt.Sprintf("sp_%d", savepointSeq.Add(1))
+	if _, err := parent.ExecContext(ctx, "SAVEPOINT "+name); err != nil {
 		return nil, err
 	}
-	return &poolTx{tx: tx}, nil
+	return &savepointTx{tx: parent, name: name}, nil
 }
 
-// poolTx is a transaction started on the pool.
-type poolTx struct{ tx *sql.Tx }
-
-func (t *poolTx) openTx(ctx context.Context) (sqlTx, error) { return savepoint(ctx, t.tx) }
-
-func (t *poolTx) ExecContext(ctx context.Context, q string, args ...any) (sql.Result, error) {
-	return t.tx.ExecContext(ctx, q, args...)
+func (s *savepointTx) ExecContext(ctx context.Context, q string, args ...any) (sql.Result, error) {
+	return s.tx.ExecContext(ctx, q, args...)
 }
 
-func (t *poolTx) QueryContext(ctx context.Context, q string, args ...any) (*sql.Rows, error) {
-	return t.tx.QueryContext(ctx, q, args...)
+func (s *savepointTx) QueryContext(ctx context.Context, q string, args ...any) (*sql.Rows, error) {
+	return s.tx.QueryContext(ctx, q, args...)
 }
 
-func (t *poolTx) Commit() error   { return t.tx.Commit() }
-func (t *poolTx) Rollback() error { return t.tx.Rollback() }
-
-// savepointTx wraps an existing transaction in a savepoint. Release is the
-// commit; rollback to the savepoint and then releasing it discards only
-// this level's writes and leaves the outer transaction usable.
-type savepointTx struct {
-	tx  *sql.Tx
-	ctx context.Context
-	n   int
+func (s *savepointTx) QueryRowContext(ctx context.Context, q string, args ...any) *sql.Row {
+	return s.tx.QueryRowContext(ctx, q, args...)
 }
 
-func (t *savepointTx) openTx(ctx context.Context) (sqlTx, error) { return savepoint(ctx, t.tx) }
-
-func (t *savepointTx) name() string {
-	if t.n == 0 {
-		t.n = nextSavepoint()
-	}
-	return fmt.Sprintf("matex_sp_%d", t.n)
-}
-
-func (t *savepointTx) ExecContext(ctx context.Context, q string, args ...any) (sql.Result, error) {
-	return t.tx.ExecContext(ctx, q, args...)
-}
-
-func (t *savepointTx) QueryContext(ctx context.Context, q string, args ...any) (*sql.Rows, error) {
-	return t.tx.QueryContext(ctx, q, args...)
-}
-
-func (t *savepointTx) Commit() error {
-	_, err := t.tx.ExecContext(t.ctx, "RELEASE SAVEPOINT "+t.name())
+func (s *savepointTx) commit() error {
+	_, err := s.tx.ExecContext(context.Background(), "RELEASE SAVEPOINT "+s.name)
 	return err
 }
 
-func (t *savepointTx) Rollback() error {
-	rctx, cancel := context.WithTimeout(context.WithoutCancel(t.ctx), savepointCleanupTimeout)
-	defer cancel()
-	name := t.name()
-	if _, err := t.tx.ExecContext(rctx, "ROLLBACK TO SAVEPOINT "+name); err != nil {
+func (s *savepointTx) rollback() error {
+	_, err := s.tx.ExecContext(context.Background(), "ROLLBACK TO SAVEPOINT "+s.name)
+	if err != nil {
 		return err
 	}
-	_, err := t.tx.ExecContext(rctx, "RELEASE SAVEPOINT "+name)
-	return err
+	_, _ = s.tx.ExecContext(context.Background(), "RELEASE SAVEPOINT "+s.name)
+	return nil
 }
-
-func savepoint(ctx context.Context, tx *sql.Tx) (sqlTx, error) {
-	sp := &savepointTx{tx: tx, ctx: ctx}
-	if _, err := tx.ExecContext(ctx, "SAVEPOINT "+sp.name()); err != nil {
-		return nil, err
-	}
-	return sp, nil
-}
-
-// savepointSeq names savepoints. The name only has to be unique among the
-// savepoints open on one connection, but a process-wide counter is simpler
-// than tracking names per connection, and the names never carry user input.
-var savepointSeq atomic.Int64
-
-func nextSavepoint() int { return int(savepointSeq.Add(1)) }

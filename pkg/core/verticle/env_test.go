@@ -3,62 +3,39 @@ package verticle
 import (
 	"testing"
 
-	"github.com/smallnest/matex/pkg/core/dbtest"
+	"github.com/smallnest/matex/pkg/core/obs"
 )
 
-// The accessor contract is the seam between the framework and a domain:
-// RequireX fails the boot when the config section is absent, X reports
-// availability with a comma-ok. These tests pin that contract so a
-// future change cannot silently reintroduce the nil-check convention.
+type sampleDep struct{ name string }
 
-func TestRequireDBAbsent(t *testing.T) {
-	e := &Env{}
-	if _, err := e.RequireDB(); err == nil {
-		t.Fatal("RequireDB on an Env without db must return an error")
+func TestProvideFromRequireAbsentAndPresent(t *testing.T) {
+	e := &Env{Metrics: obs.NewMetrics()}
+	if _, err := Require[*sampleDep](e); err == nil {
+		t.Fatal("Require on empty Env must fail")
 	}
-	if dbc, ok := e.DB(); ok || dbc != nil {
-		t.Fatalf("DB() on an Env without db: got (%v, %v), want (nil, false)", dbc, ok)
+	if got, ok := From[*sampleDep](e); ok || got != nil {
+		t.Fatalf("From on empty Env = (%v, %v), want (nil, false)", got, ok)
 	}
-}
 
-func TestRequireDBPresent(t *testing.T) {
-	d := dbtest.Start(t)
-	e := &Env{db: d}
-	got, err := e.RequireDB()
+	want := &sampleDep{name: "primary"}
+	Provide(e, want)
+	got, err := Require[*sampleDep](e)
 	if err != nil {
-		t.Fatalf("RequireDB on an Env with db: %v", err)
+		t.Fatalf("Require: %v", err)
 	}
-	if got != d {
-		t.Fatal("RequireDB returned a different handle than the one set")
+	if got != want {
+		t.Fatalf("Require returned %v, want %v", got, want)
 	}
-	if dbc, ok := e.DB(); !ok || dbc != d {
-		t.Fatalf("DB() on an Env with db: got (%v, %v), want (d, true)", dbc, ok)
+	if v, ok := From[*sampleDep](e); !ok || v != want {
+		t.Fatalf("From = (%v, %v), want (%v, true)", v, ok, want)
 	}
 }
 
-func TestOptionalAccessorsAbsent(t *testing.T) {
-	e := &Env{}
-	if _, err := e.RequireRedis(); err == nil {
-		t.Error("RequireRedis on an Env without redis must return an error")
+func TestFromNilEnv(t *testing.T) {
+	if _, ok := From[*sampleDep](nil); ok {
+		t.Fatal("From(nil) must return false")
 	}
-	if _, err := e.RequireMemcache(); err == nil {
-		t.Error("RequireMemcache on an Env without memcache must return an error")
-	}
-	if _, err := e.RequireKafka(); err == nil {
-		t.Error("RequireKafka on an Env without kafka must return an error")
-	}
-	for _, name := range []string{"redis", "memcache", "kafka"} {
-		var ok bool
-		switch name {
-		case "redis":
-			_, ok = e.Redis()
-		case "memcache":
-			_, ok = e.Memcache()
-		case "kafka":
-			_, ok = e.Kafka()
-		}
-		if ok {
-			t.Errorf("%s: accessor reported available on an Env without it", name)
-		}
+	if _, err := Require[*sampleDep](nil); err == nil {
+		t.Fatal("Require(nil) must return error")
 	}
 }

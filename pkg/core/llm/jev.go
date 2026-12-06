@@ -11,7 +11,6 @@ package llm
 import (
 	"context"
 	"errors"
-	"io"
 	"net/http"
 
 	"github.com/smallnest/matex/pkg/core/errs"
@@ -157,17 +156,9 @@ func (c *Client) Decide(ctx context.Context, req DecideRequest) (*DecideResponse
 		return nil, errs.InternalWrap(0, err, "llm: build decide request")
 	}
 	body = jevAsk(c.jevVia, req.Model, body)
-	resp, err := c.post(ctx, jevPath(c.jevVia), jevHeaders(c.jevVia, req.Model, c.apiKey), body)
+	respBody, err := c.postBytes(ctx, jevPath(c.jevVia), jevHeaders(c.jevVia, req.Model, c.apiKey), body)
 	if err != nil {
 		return nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxReplyBytes+1))
-	if err != nil {
-		return nil, errs.Wrap(errs.KindUnavailable, 0, err, "llm: read decide reply")
-	}
-	if len(respBody) > maxReplyBytes {
-		return nil, errs.Internal(0, "llm: reply exceeds 16MiB")
 	}
 	respBody, err = jevAnswer(c.jevVia, respBody)
 	if err != nil {
@@ -291,6 +282,9 @@ func jevConfidence(ps map[string]any) float64 {
 		if f, ok := v.(float64); ok {
 			top, n = max(top, f), n+1
 		}
+	}
+	if n == 0 {
+		return 0
 	}
 	if n < 2 {
 		return 1
