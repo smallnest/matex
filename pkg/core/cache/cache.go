@@ -83,6 +83,11 @@ func GetOrLoad[T any](ctx context.Context, s Store, key string, cfg Config, load
 	}
 
 	res, err, _ := groupFor(s).Do(key, func() (any, error) {
+		// A caller can miss before a previous flight fills the cache and only
+		// enter Do after it finishes; re-checking here avoids a duplicate load.
+		if v, ok := readTyped[T](ctx, s, key); ok {
+			return v, nil
+		}
 		v, err := load(ctx)
 		if err != nil {
 			return zero, err
