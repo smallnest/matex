@@ -220,7 +220,7 @@ func TestDispatchManyKeepsOrder(t *testing.T) {
 	}
 }
 
-func TestDispatchInsideTxWaitsForCommit(t *testing.T) {
+func TestDispatchInsideTxIsAtomicWithCaller(t *testing.T) {
 	resetFixtures()
 	q, _ := setup(t)
 
@@ -228,7 +228,17 @@ func TestDispatchInsideTxWaitsForCommit(t *testing.T) {
 	err := q.db.WithTx(t.Context(), func(ctx context.Context, tx *db.Tx) error {
 		var err error
 		id, err = q.Dispatch(ctx, Unit{ID: 1})
-		return err
+		if err != nil {
+			return err
+		}
+		n, err := db.QueryScalar[int64](ctx, tx, `SELECT COUNT(*) FROM jobs`)
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			t.Fatalf("inside the tx %d rows are visible, want the dispatched row", n)
+		}
+		return nil
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -237,8 +247,6 @@ func TestDispatchInsideTxWaitsForCommit(t *testing.T) {
 		t.Fatalf("after commit there are %d pending jobs, want 1", n)
 	}
 
-	// The row is visible only because the commit already happened: inside
-	// the transaction it must not exist yet.
 	err = q.db.WithTx(t.Context(), func(ctx context.Context, tx *db.Tx) error {
 		if _, err := q.Dispatch(ctx, Unit{ID: 2}); err != nil {
 			return err
@@ -247,8 +255,8 @@ func TestDispatchInsideTxWaitsForCommit(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		if n != 1 {
-			t.Fatalf("inside the tx %d rows are visible, want only the committed one", n)
+		if n != 2 {
+			t.Fatalf("inside the tx %d rows are visible, want the committed and transactional rows", n)
 		}
 		return errBoom
 	})
@@ -275,6 +283,29 @@ func TestDispatchAfterRollbackDropsEveryJob(t *testing.T) {
 	}
 	if n, _ := q.Count(t.Context(), DefaultQueue, StatusPending); n != 0 {
 		t.Fatalf("%d pending after rollback", n)
+	}
+}
+
+func TestDispatchInsideTxReturnsWriteError(t *testing.T) {
+	resetFixtures()
+	q, _ := setup(t)
+	if q.db.Driver() != db.SQLite {
+		t.Skip("uses a SQLite trigger to reject inserts")
+	}
+	if _, err := q.db.Exec(t.Context(),
+		`CREATE TRIGGER reject_jobs BEFORE INSERT ON jobs BEGIN SELECT RAISE(ABORT, 'jobs rejected'); END`); err != nil {
+		t.Fatal(err)
+	}
+
+	err := q.db.WithTx(t.Context(), func(ctx context.Context, tx *db.Tx) error {
+		_, err := q.Dispatch(ctx, Unit{ID: 1})
+		return err
+	})
+	if err == nil || !strings.Contains(err.Error(), "jobs rejected") {
+		t.Fatalf("err = %v, want the insert failure propagated to the caller", err)
+	}
+	if n, _ := q.Count(t.Context(), DefaultQueue, StatusPending); n != 0 {
+		t.Fatalf("rolled-back dispatch left %d pending jobs", n)
 	}
 }
 
@@ -795,6 +826,99 @@ func TestBatchDispatchInsideTxRunsAfterCommit(t *testing.T) {
 	q.RunOnce(t.Context(), WorkerOptions{})
 	if ran.Load() != 1 {
 		t.Fatal("OnSuccess did not run after the batch finished")
+	}
+}
+
+func TestBatchSettlementFailureRollsBackAndRecovers(t *testing.T) {
+	resetFixtures()
+	q, clock := setup(t)
+	if q.db.Driver() != db.SQLite {
+		t.Skip("uses a SQLite trigger to fail batch settlement")
+	}
+	b, _ := q.Batch(t.Context(), []Job{Unit{ID: 1}})
+	var hooks atomic.Int32
+	b.OnSuccess(func(context.Context, *Batch) error { hooks.Add(1); return nil })
+	if err := b.Dispatch(t.Context(), q); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.db.Exec(t.Context(),
+		`CREATE TRIGGER fail_settle BEFORE UPDATE ON job_batches BEGIN SELECT RAISE(ABORT, 'settle failed'); END`); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := q.RunOnce(t.Context(), WorkerOptions{}); err == nil {
+		t.Fatal("RunOnce succeeded while batch settlement failed")
+	}
+	got, err := q.FindBatch(t.Context(), b.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Pending() != 1 || got.Done() {
+		t.Fatalf("after failed settlement: batch = %+v, want pending=1 done=false", got)
+	}
+	if hooks.Load() != 0 {
+		t.Fatal("batch hooks ran for a rolled-back settlement")
+	}
+	jobs, err := q.db.QueryScalar[int64](t.Context(), `SELECT COUNT(*) FROM jobs`)
+	if err != nil || jobs != 1 {
+		t.Fatalf("jobs = %d, %v; want the failed completion rolled back", jobs, err)
+	}
+
+	if _, err := q.db.Exec(t.Context(), `DROP TRIGGER fail_settle`); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(31 * time.Second)
+	if n, err := q.RunOnce(t.Context(), WorkerOptions{}); err != nil || n != 1 {
+		t.Fatalf("RunOnce after recovery = %d, %v; want 1", n, err)
+	}
+	got, err = q.FindBatch(t.Context(), b.ID)
+	if err != nil || got.Pending() != 0 || !got.Done() || hooks.Load() != 1 {
+		t.Fatalf("after recovery: batch = %+v, hooks=%d, err=%v", got, hooks.Load(), err)
+	}
+}
+
+func TestFailedJobSettlementFailureRollsBackAndRecovers(t *testing.T) {
+	resetFixtures()
+	q, clock := setup(t)
+	if q.db.Driver() != db.SQLite {
+		t.Skip("uses a SQLite trigger to fail batch settlement")
+	}
+	b, _ := q.Batch(t.Context(), []Job{Failing{ID: 1}})
+	var hooks atomic.Int32
+	b.OnFailure(func(context.Context, *Batch) error { hooks.Add(1); return nil })
+	if err := b.Dispatch(t.Context(), q, OnTries(1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := q.db.Exec(t.Context(),
+		`CREATE TRIGGER fail_settle BEFORE UPDATE ON job_batches BEGIN SELECT RAISE(ABORT, 'settle failed'); END`); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := q.RunOnce(t.Context(), WorkerOptions{}); err == nil {
+		t.Fatal("RunOnce succeeded while failed-job settlement failed")
+	}
+	got, err := q.FindBatch(t.Context(), b.ID)
+	if err != nil || got.Pending() != 1 || got.Failed != 0 || got.Done() {
+		t.Fatalf("after failed settlement: batch = %+v, err=%v", got, err)
+	}
+	failed, err := q.db.QueryScalar[int64](t.Context(), `SELECT COUNT(*) FROM failed_jobs`)
+	if err != nil || failed != 0 {
+		t.Fatalf("failed_jobs = %d, %v; want the failure record rolled back", failed, err)
+	}
+	if hooks.Load() != 0 {
+		t.Fatal("batch hooks ran for a rolled-back settlement")
+	}
+
+	if _, err := q.db.Exec(t.Context(), `DROP TRIGGER fail_settle`); err != nil {
+		t.Fatal(err)
+	}
+	clock.Advance(31 * time.Second)
+	if n, err := q.RunOnce(t.Context(), WorkerOptions{}); err != nil || n != 1 {
+		t.Fatalf("RunOnce after recovery = %d, %v; want 1", n, err)
+	}
+	got, err = q.FindBatch(t.Context(), b.ID)
+	if err != nil || got.Pending() != 0 || got.Failed != 1 || !got.Done() || hooks.Load() != 1 {
+		t.Fatalf("after recovery: batch = %+v, hooks=%d, err=%v", got, hooks.Load(), err)
 	}
 }
 

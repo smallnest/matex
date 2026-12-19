@@ -66,6 +66,45 @@ func sqliteTestDB(t *testing.T) *DB {
 	return d
 }
 
+func TestSQLitePragmasApplyToEveryPooledConnection(t *testing.T) {
+	ctx := t.Context()
+	d, err := Open(ctx, Config{
+		Driver:       SQLite,
+		DSN:          "file:" + filepath.Join(t.TempDir(), "pool.db"),
+		MaxOpenConns: 2,
+		MaxIdleConns: 2,
+	})
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+
+	conn1, err := d.SQL().Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn1.Close()
+	conn2, err := d.SQL().Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn2.Close()
+
+	for i, conn := range []*sql.Conn{conn1, conn2} {
+		var foreignKeys, busyTimeout int
+		if err := conn.QueryRowContext(ctx, `PRAGMA foreign_keys`).Scan(&foreignKeys); err != nil {
+			t.Fatalf("connection %d foreign_keys: %v", i+1, err)
+		}
+		if err := conn.QueryRowContext(ctx, `PRAGMA busy_timeout`).Scan(&busyTimeout); err != nil {
+			t.Fatalf("connection %d busy_timeout: %v", i+1, err)
+		}
+		if foreignKeys != 1 || busyTimeout != 5000 {
+			t.Fatalf("connection %d pragmas: foreign_keys=%d busy_timeout=%d, want 1 and 5000",
+				i+1, foreignKeys, busyTimeout)
+		}
+	}
+}
+
 func TestQueryHelpersSQLite(t *testing.T) {
 	ctx := t.Context()
 	d := sqliteTestDB(t)

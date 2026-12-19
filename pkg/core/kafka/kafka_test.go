@@ -164,6 +164,71 @@ func TestRunConsumerStopsOnCancel(t *testing.T) {
 	}
 }
 
+func TestRunConsumerShutdownDoesNotCommitInterruptedRecord(t *testing.T) {
+	const topic = "t.shutdown-uncommitted"
+	cl := newCluster(t, topic)
+	cfg := kafka.Config{Brokers: cl.ListenAddrs()}
+
+	p, err := kafka.NewProducer(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	if err := p.SendSync(t.Context(), topic, nil, []byte("unfinished")); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx1, cancel1 := context.WithCancel(t.Context())
+	entered := make(chan struct{})
+	stopped := make(chan error, 1)
+	go func() {
+		stopped <- kafka.RunConsumer(ctx1, cfg, "g-shutdown-uncommitted", []string{topic},
+			func(ctx context.Context, _ *kafka.Message) error {
+				close(entered)
+				<-ctx.Done()
+				return ctx.Err()
+			})
+	}()
+	select {
+	case <-entered:
+	case <-time.After(30 * time.Second):
+		cancel1()
+		t.Fatal("consumer never received the message")
+	}
+	cancel1()
+	select {
+	case err := <-stopped:
+		if err != nil {
+			t.Fatalf("first consumer returned %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("consumer did not stop after cancellation")
+	}
+
+	ctx2, cancel2 := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel2()
+	got := make(chan string, 1)
+	go func() {
+		_ = kafka.RunConsumer(ctx2, cfg, "g-shutdown-uncommitted", []string{topic},
+			func(_ context.Context, m *kafka.Message) error {
+				select {
+				case got <- string(m.Value):
+				default:
+				}
+				cancel2()
+				return nil
+			})
+	}()
+	select {
+	case value := <-got:
+		if value != "unfinished" {
+			t.Fatalf("redelivered value = %q, want unfinished", value)
+		}
+	case <-ctx2.Done():
+		t.Fatal("interrupted record was committed during shutdown and never redelivered")
+	}
+}
+
 // consumeOne starts a consumer and hands back the first message it sees.
 func consumeOne(ctx context.Context, t *testing.T, cfg kafka.Config, group, topic string) <-chan *kafka.Message {
 	t.Helper()

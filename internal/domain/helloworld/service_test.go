@@ -1,8 +1,11 @@
 package helloworld
 
 import (
+	"net/http"
 	"testing"
 
+	"github.com/smallnest/matex/pkg/core/dbtest"
+	"github.com/smallnest/matex/pkg/core/errs"
 	"github.com/smallnest/matex/pkg/core/redistest"
 )
 
@@ -47,5 +50,17 @@ func TestStatsNoDB(t *testing.T) {
 	_, err := svc.Stats(t.Context(), "x")
 	if err == nil {
 		t.Fatal("expected unavailable error")
+	}
+}
+
+func TestStatsUnknownNameIsNotFound(t *testing.T) {
+	svc := New(Deps{DB: dbtest.Start(t)})
+	_, err := svc.Stats(t.Context(), "nobody")
+	if err == nil {
+		t.Fatal("expected not found error")
+	}
+	status, code, _ := errs.Status(err)
+	if status != http.StatusNotFound || code != 40401 {
+		t.Fatalf("status=%d code=%d, want 404 and 40401", status, code)
 	}
 }

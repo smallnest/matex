@@ -545,26 +545,20 @@ func (q *Queue) dispatch(ctx context.Context, jobs []Job, opts []DispatchOption)
 		return execInsertRows(ctx, d, rows)
 	}
 
-	if db.InTx(ctx) {
-		if tx, ok := db.TxFrom(ctx); ok {
-			for batchID := range batchCounts {
-				cancelled, err := db.QueryScalar[bool](ctx, tx, `SELECT cancelled FROM job_batches WHERE id = ?`, batchID)
-				if errors.Is(err, db.ErrNoRow) {
-					return nil, errs.NotFound(40401, "queue: batch %s not found", batchID)
-				}
-				if err != nil {
-					return nil, wrap("dispatch", err)
-				}
-				if cancelled {
-					return nil, ErrBatchCancelled
-				}
+	if tx, ok := db.TxFrom(ctx); ok {
+		for batchID := range batchCounts {
+			cancelled, err := db.QueryScalar[bool](ctx, tx, `SELECT cancelled FROM job_batches WHERE id = ?`, batchID)
+			if errors.Is(err, db.ErrNoRow) {
+				return nil, errs.NotFound(40401, "queue: batch %s not found", batchID)
+			}
+			if err != nil {
+				return nil, wrap("dispatch", err)
+			}
+			if cancelled {
+				return nil, ErrBatchCancelled
 			}
 		}
-		if err := db.AfterCommit(ctx, func(ctx context.Context) error {
-			return wrap("dispatch", q.db.WithTx(ctx, func(ctx context.Context, tx *db.Tx) error {
-				return write(ctx, tx)
-			}))
-		}); err != nil {
+		if err := write(ctx, tx); err != nil {
 			return nil, wrap("dispatch", err)
 		}
 		return ids, nil

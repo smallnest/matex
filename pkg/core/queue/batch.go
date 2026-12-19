@@ -274,12 +274,7 @@ func (q *Queue) CancelBatch(ctx context.Context, id string) error {
 	return nil
 }
 
-func (q *Queue) settleBatch(ctx context.Context, batchID, failedJobID string) {
-	if ctx.Err() != nil {
-		sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		ctx = sctx
-	}
+func (q *Queue) settleBatchTx(ctx context.Context, tx *db.Tx, batchID, failedJobID string) (*batchRow, error) {
 	failedInc := 0
 	if failedJobID != "" {
 		failedInc = 1
@@ -287,7 +282,7 @@ func (q *Queue) settleBatch(ctx context.Context, batchID, failedJobID string) {
 	now := q.now(ctx).UnixNano()
 
 	// finished_at MUST precede pending decrement so MySQL left-to-right SET evaluation sees prior pending == 1.
-	res, err := q.db.Exec(ctx,
+	res, err := tx.Exec(ctx,
 		`UPDATE job_batches
 		 SET finished_at = CASE WHEN pending = 1 THEN ? ELSE finished_at END,
 		     pending = pending - 1,
@@ -295,26 +290,39 @@ func (q *Queue) settleBatch(ctx context.Context, batchID, failedJobID string) {
 		 WHERE id = ? AND pending > 0 AND cancelled = FALSE`,
 		now, failedInc, batchID)
 	if err != nil {
-		obs.Error(ctx, "queue settleBatch update error", "batch_id", batchID, "err", err)
-		return
+		return nil, err
 	}
 	aff, err := res.RowsAffected()
-	if err != nil || aff == 0 {
-		return
+	if err != nil {
+		return nil, err
+	}
+	if aff == 0 {
+		return nil, nil
 	}
 
-	r, err := q.db.QueryOne[batchRow](ctx,
+	r, err := tx.QueryOne[batchRow](ctx,
 		`SELECT id, name, total, pending, failed, cancelled, created_at, finished_at FROM job_batches WHERE id = ?`,
 		batchID)
 	if err != nil {
-		obs.Error(ctx, "queue settleBatch reload error", "batch_id", batchID, "err", err)
-		return
+		return nil, err
 	}
 	if r.FinishedAt == nil {
+		return nil, nil
+	}
+	return r, nil
+}
+
+func (q *Queue) runBatchHooks(ctx context.Context, r *batchRow) {
+	if r == nil {
 		return
 	}
+	if ctx.Err() != nil {
+		hctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		ctx = hctx
+	}
 	b := r.toBatch()
-	if !takeHooks(batchID, b.hooks) {
+	if !takeHooks(r.ID, b.hooks) {
 		return
 	}
 	q.callHooks(ctx, b)

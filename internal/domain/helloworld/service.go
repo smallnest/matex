@@ -2,9 +2,11 @@ package helloworld
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/smallnest/matex/pkg/core/db"
+	"github.com/smallnest/matex/pkg/core/errs"
 	"github.com/smallnest/matex/pkg/core/kafka"
 	"github.com/smallnest/matex/pkg/core/memcache"
 	"github.com/smallnest/matex/pkg/core/obs"
@@ -93,7 +95,11 @@ func (s *Service) Stats(ctx context.Context, name string) (*GreetStat, error) {
 	if s.dao == nil {
 		return nil, errNoDB
 	}
-	return s.dao.Stat(ctx, name)
+	stat, err := s.dao.Stat(ctx, name)
+	if errors.Is(err, db.ErrNoRow) {
+		return nil, errs.NotFound(40401, "greet stat %q not found", name)
+	}
+	return stat, err
 }
 
 // HandleGreetingEvent consumes the example topic (wired when the

@@ -262,6 +262,11 @@ func consume(ctx context.Context, cfg Config, group string, topics []string, h H
 				Time:      r.Timestamp,
 			}
 			if err := handle(msgCtx, h, msg); err != nil {
+				if ctx.Err() != nil {
+					obs.Warn(ctx, "kafka message interrupted during shutdown; leaving uncommitted",
+						"topic", r.Topic, "partition", r.Partition, "offset", r.Offset, "err", err)
+					break
+				}
 				obs.Error(msgCtx, "kafka message failed", "topic", r.Topic, "offset", r.Offset, "err", err)
 				if deadLetter != nil {
 					deadLetter(msgCtx, msg, err)

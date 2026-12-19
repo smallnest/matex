@@ -341,6 +341,61 @@ func TestMemoryFinishAndRelease(t *testing.T) {
 	}
 }
 
+func TestMemoryDoesNotEvictInflightKeys(t *testing.T) {
+	store := NewMemoryWithLimit(1)
+	ctx := context.Background()
+
+	if ok, err := store.Begin(ctx, "a", time.Hour); err != nil || !ok {
+		t.Fatalf("begin a: ok=%v err=%v", ok, err)
+	}
+	if ok, err := store.Begin(ctx, "b", time.Hour); err != nil || !ok {
+		t.Fatalf("begin b: ok=%v err=%v", ok, err)
+	}
+	if ok, err := store.Begin(ctx, "a", time.Hour); err != nil || ok {
+		t.Fatalf("begin a again: ok=%v err=%v; in-flight lock was evicted", ok, err)
+	}
+	if ok, err := store.Begin(ctx, "b", time.Hour); err != nil || ok {
+		t.Fatalf("begin b again: ok=%v err=%v; in-flight lock was evicted", ok, err)
+	}
+	if err := store.Finish(ctx, "a", nil, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Finish(ctx, "b", nil, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if store.Len() != 0 {
+		t.Fatalf("store holds %d entries after releasing both locks", store.Len())
+	}
+}
+
+func TestMemoryFinishDoesNotResurrectEvictedKey(t *testing.T) {
+	store := NewMemoryWithLimit(2)
+	ctx := context.Background()
+	for _, key := range []string{"old", "new"} {
+		if ok, err := store.Begin(ctx, key, time.Hour); err != nil || !ok {
+			t.Fatalf("begin %s: ok=%v err=%v", key, ok, err)
+		}
+		if err := store.Finish(ctx, key, &Outcome{}, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ok, err := store.Begin(ctx, "third", time.Hour); err != nil || !ok {
+		t.Fatalf("begin third: ok=%v err=%v", ok, err)
+	}
+	if _, found, err := store.Load(ctx, "old"); err != nil || found {
+		t.Fatalf("old outcome = found:%v err:%v; want evicted", found, err)
+	}
+	if err := store.Finish(ctx, "old", &Outcome{}, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.Len(); got != 2 {
+		t.Fatalf("Len = %d, want 2; Finish resurrected an evicted key", got)
+	}
+	if _, found, err := store.Load(ctx, "old"); err != nil || found {
+		t.Fatalf("old outcome after late Finish = found:%v err:%v; want absent", found, err)
+	}
+}
+
 func TestClassify(t *testing.T) {
 	if got := classify(map[string]string{"a": "b"}, nil); got == nil || got.Failed {
 		t.Fatalf("success: %+v", got)

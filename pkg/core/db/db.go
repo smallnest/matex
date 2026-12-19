@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"reflect"
 	"strings"
 	"time"
@@ -81,7 +82,11 @@ func Open(ctx context.Context, cfg Config) (*DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	raw, err := sql.Open(drv, cfg.DSN)
+	dsn := cfg.DSN
+	if cfg.Driver == SQLite {
+		dsn = withSQLitePragmas(dsn)
+	}
+	raw, err := sql.Open(drv, dsn)
 	if err != nil {
 		return nil, fmt.Errorf("db: open %s: %w", cfg.Driver, err)
 	}
@@ -120,10 +125,44 @@ func Open(ctx context.Context, cfg Config) (*DB, error) {
 		return nil, fmt.Errorf("db: ping %s: %w", cfg.Driver, err)
 	}
 
-	if cfg.Driver == SQLite {
-		_, _ = raw.ExecContext(ctx, `PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;`)
-	}
 	return &DB{sql: raw, driver: cfg.Driver, slow: slow}, nil
+}
+
+func withSQLitePragmas(dsn string) string {
+	query := ""
+	if i := strings.IndexByte(dsn, '?'); i >= 0 {
+		query = dsn[i+1:]
+	}
+	values, err := url.ParseQuery(query)
+	if err != nil {
+		return dsn
+	}
+	hasPragma := func(name string) bool {
+		for _, pragma := range values["_pragma"] {
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(pragma)), name) {
+				return true
+			}
+		}
+		return false
+	}
+	var added []string
+	if !hasPragma("foreign_keys") {
+		added = append(added, "_pragma=foreign_keys(1)")
+	}
+	if !hasPragma("busy_timeout") {
+		added = append(added, "_pragma=busy_timeout(5000)")
+	}
+	if len(added) == 0 {
+		return dsn
+	}
+	sep := "?"
+	if strings.Contains(dsn, "?") {
+		sep = "&"
+	}
+	if strings.HasSuffix(dsn, "?") || strings.HasSuffix(dsn, "&") {
+		sep = ""
+	}
+	return dsn + sep + strings.Join(added, "&")
 }
 
 // Driver returns the active backend driver.

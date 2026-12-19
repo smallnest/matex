@@ -32,12 +32,21 @@ func NewDAO(d *db.DB) *DAO { return &DAO{db: d} }
 // (rewritten to $1..$n for postgres) and an UPDATE-then-INSERT instead of a
 // driver-specific upsert.
 func (d *DAO) IncrementGreet(ctx context.Context, name string) (int64, error) {
-	res, err := d.db.Exec(ctx, `UPDATE greet_stats SET count = count + 1 WHERE name = ?`, name)
-	if err != nil {
-		return 0, err
-	}
-	if n, err := res.RowsAffected(); err == nil && n == 0 {
-		if _, err := d.db.Exec(ctx, `INSERT INTO greet_stats (name, count) VALUES (?, 1)`, name); err != nil {
+	for attempt := 0; ; attempt++ {
+		res, err := d.db.Exec(ctx, `UPDATE greet_stats SET count = count + 1 WHERE name = ?`, name)
+		if err != nil {
+			return 0, err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return 0, err
+		}
+		if n > 0 {
+			break
+		}
+		if _, err := d.db.Exec(ctx, `INSERT INTO greet_stats (name, count) VALUES (?, 1)`, name); err == nil {
+			break
+		} else if attempt > 0 {
 			return 0, err
 		}
 	}

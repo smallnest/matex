@@ -208,17 +208,27 @@ type entry struct {
 	owner   string
 	done    bool
 	expires time.Time
+	seq     uint64
 }
 
-// Memory is an in-process bounded idempotency store with O(1) amortized eviction.
+type memoryRef struct {
+	key string
+	seq uint64
+}
+
+// Memory is an in-process idempotency store. In-flight locks are never evicted;
+// completed outcomes are capped at maxEntries and evicted in FIFO order.
 type Memory struct {
 	now        func() time.Time
 	maxEntries int
 
-	mu    sync.Mutex
-	items map[string]entry
-	order []string // insertion FIFO for O(1) bounded eviction
-	head  int
+	mu        sync.Mutex
+	items     map[string]entry
+	allOrder  []memoryRef
+	allHead   int
+	doneOrder []memoryRef
+	doneHead  int
+	seq       uint64
 }
 
 // NewMemory creates a bounded in-process idempotency store.
@@ -244,17 +254,25 @@ func (m *Memory) Begin(ctx context.Context, key string, ttl time.Duration) (bool
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	m.evictStepLocked(now)
-	if e, ok := m.items[key]; ok && now.Before(e.expires) {
-		return false, nil
+	m.evictExpiredStepLocked(now)
+	if e, ok := m.items[key]; ok {
+		if now.Before(e.expires) {
+			return false, nil
+		}
+		delete(m.items, key)
 	}
 	for len(m.items) >= m.maxEntries {
-		if !m.evictOneOldestLocked() {
-			break
+		if m.evictOneDoneLocked() {
+			continue
 		}
+		if m.evictExpiredStepLocked(now) {
+			continue
+		}
+		break
 	}
-	m.items[key] = entry{owner: owner, expires: now.Add(ttl)}
-	m.order = append(m.order, key)
+	m.seq++
+	m.items[key] = entry{owner: owner, expires: now.Add(ttl), seq: m.seq}
+	m.allOrder = append(m.allOrder, memoryRef{key: key, seq: m.seq})
 	return true, nil
 }
 
@@ -275,14 +293,31 @@ func (m *Memory) Finish(ctx context.Context, key string, outcome *Outcome, ttl t
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if e, ok := m.items[key]; ok && owner != "" && e.owner != "" && e.owner != owner {
+	e, ok := m.items[key]
+	if !ok {
+		return nil
+	}
+	if !now.Before(e.expires) {
+		delete(m.items, key)
+		return nil
+	}
+	if owner != "" && e.owner != "" && e.owner != owner {
 		return nil
 	}
 	if outcome == nil {
 		delete(m.items, key)
 		return nil
 	}
-	m.items[key] = entry{outcome: *outcome, owner: owner, done: true, expires: now.Add(ttl)}
+	wasDone := e.done
+	e.outcome = *outcome
+	e.owner = owner
+	e.done = true
+	e.expires = now.Add(ttl)
+	m.items[key] = e
+	if !wasDone {
+		m.doneOrder = append(m.doneOrder, memoryRef{key: key, seq: e.seq})
+	}
+	m.enforceLimitLocked()
 	return nil
 }
 
@@ -292,50 +327,65 @@ func (m *Memory) Len() int {
 	return len(m.items)
 }
 
-func (m *Memory) evictStepLocked(now time.Time) {
+func (m *Memory) evictExpiredStepLocked(now time.Time) bool {
+	removed := false
 	checked := 0
-	for m.head < len(m.order) && checked < evictBatchSize {
-		k := m.order[m.head]
-		e, ok := m.items[k]
-		if !ok {
-			m.head++
-			checked++
+	for m.allHead < len(m.allOrder) && checked < evictBatchSize {
+		ref := m.allOrder[m.allHead]
+		checked++
+		e, ok := m.items[ref.key]
+		if !ok || e.seq != ref.seq {
+			m.allHead++
 			continue
 		}
 		if !now.Before(e.expires) {
-			delete(m.items, k)
-			m.head++
-			checked++
+			delete(m.items, ref.key)
+			m.allHead++
+			removed = true
 			continue
 		}
 		break
 	}
-	m.compactOrderLocked()
+	m.compactAllOrderLocked()
+	return removed
 }
 
-func (m *Memory) evictOneOldestLocked() bool {
-	for m.head < len(m.order) {
-		k := m.order[m.head]
-		m.head++
-		if _, ok := m.items[k]; ok {
-			delete(m.items, k)
-			m.compactOrderLocked()
-			return true
+func (m *Memory) evictOneDoneLocked() bool {
+	for m.doneHead < len(m.doneOrder) {
+		ref := m.doneOrder[m.doneHead]
+		m.doneHead++
+		e, ok := m.items[ref.key]
+		if !ok || e.seq != ref.seq || !e.done {
+			continue
 		}
-	}
-	for k := range m.items {
-		delete(m.items, k)
+		delete(m.items, ref.key)
+		m.compactDoneOrderLocked()
 		return true
 	}
+	m.compactDoneOrderLocked()
 	return false
 }
 
-func (m *Memory) compactOrderLocked() {
-	if m.head > 1024 && m.head*2 >= len(m.order) {
-		rem := copy(m.order, m.order[m.head:])
-		clear(m.order[rem:])
-		m.order = m.order[:rem]
-		m.head = 0
+func (m *Memory) enforceLimitLocked() {
+	for len(m.items) > m.maxEntries && m.evictOneDoneLocked() {
+	}
+}
+
+func (m *Memory) compactAllOrderLocked() {
+	if m.allHead > 1024 && m.allHead*2 >= len(m.allOrder) {
+		rem := copy(m.allOrder, m.allOrder[m.allHead:])
+		clear(m.allOrder[rem:])
+		m.allOrder = m.allOrder[:rem]
+		m.allHead = 0
+	}
+}
+
+func (m *Memory) compactDoneOrderLocked() {
+	if m.doneHead > 1024 && m.doneHead*2 >= len(m.doneOrder) {
+		rem := copy(m.doneOrder, m.doneOrder[m.doneHead:])
+		clear(m.doneOrder[rem:])
+		m.doneOrder = m.doneOrder[:rem]
+		m.doneHead = 0
 	}
 }
 

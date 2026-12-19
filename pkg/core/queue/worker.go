@@ -294,9 +294,6 @@ func (q *Queue) attemptRow(ctx context.Context, row dueRow) (attemptErr, err err
 		return attemptErr, ferr
 	}
 	if failed {
-		if bid := deref(row.BatchID); bid != "" {
-			q.settleBatch(ctx, bid, row.ID)
-		}
 		q.runFailedHook(ctx, row.Name, jsonx.Value(row.Payload), opts, attemptErr)
 	}
 	return attemptErr, nil
@@ -308,19 +305,33 @@ func (q *Queue) completeRow(ctx context.Context, row dueRow) error {
 		defer scancel()
 		ctx = sctx
 	}
-	res, err := q.db.Exec(ctx,
-		`DELETE FROM jobs WHERE id = ? AND status = 'reserved' AND attempts = ?`,
-		row.ID, row.Attempts)
+	var finished *batchRow
+	err := q.db.WithTx(ctx, func(ctx context.Context, tx *db.Tx) error {
+		res, err := tx.Exec(ctx,
+			`DELETE FROM jobs WHERE id = ? AND status = 'reserved' AND attempts = ?`,
+			row.ID, row.Attempts)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return nil
+		}
+		if bid := deref(row.BatchID); bid != "" {
+			finished, err = q.settleBatchTx(ctx, tx, bid, "")
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	if err != nil {
 		return wrap("complete", err)
 	}
-	n, err := res.RowsAffected()
-	if err != nil || n == 0 {
-		return wrap("complete", err)
-	}
-	if bid := deref(row.BatchID); bid != "" {
-		q.settleBatch(ctx, bid, "")
-	}
+	q.runBatchHooks(ctx, finished)
 	return nil
 }
 
@@ -360,6 +371,7 @@ func (q *Queue) failRow(ctx context.Context, row dueRow, cause error) (bool, err
 		exc += "\n" + string(pe.Stack)
 	}
 	var deleted bool
+	var finished *batchRow
 	err := q.db.WithTx(ctx, func(ctx context.Context, tx *db.Tx) error {
 		res, err := tx.Exec(ctx,
 			`DELETE FROM jobs WHERE id = ? AND status = 'reserved' AND attempts = ?`,
@@ -375,9 +387,24 @@ func (q *Queue) failRow(ctx context.Context, row dueRow, cause error) (bool, err
 		_, err = tx.Exec(ctx, `INSERT INTO failed_jobs (`+failedCols+`) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			id.NewCompactAt(now), row.ID, row.Queue, row.Name, row.Payload, exc, row.Attempts, now.UnixNano(),
 			deref(row.BatchID), row.Timeout, row.Tries, row.Backoff, row.MaxExceptions)
-		return err
+		if err != nil {
+			return err
+		}
+		if bid := deref(row.BatchID); bid != "" {
+			finished, err = q.settleBatchTx(ctx, tx, bid, row.ID)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
 	})
-	return deleted, wrap("fail", err)
+	if err != nil {
+		return false, wrap("fail", err)
+	}
+	if deleted {
+		q.runBatchHooks(ctx, finished)
+	}
+	return deleted, nil
 }
 
 func withAttemptContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
