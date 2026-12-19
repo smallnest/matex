@@ -4,7 +4,7 @@
 		<meta charset="utf-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1" />
 		<title>数据库 — matex</title>
-		<meta name="description" content="pkg/core/db：三个驱动一份便携 SQL、泛型扫描、WithTx 与密封的 Querier、重复键映射成 409、按文件名序的迁移与慢查询日志。" />
+		<meta name="description" content="pkg/core/db：三个驱动一份便携 SQL、CRUD 与 struct/map/单列泛型扫描、WithTx 与 savepoint、密封的 Querier、重复键映射成 409、按文件名序的迁移与慢查询日志。" />
 		<link rel="stylesheet" href="../../assets/site.css" />
 	</head>
 	<body data-page="guide/concepts/database">
@@ -91,6 +91,11 @@ _, err := d.Exec(ctx, insert, "hello-matex", "Hello matex", 0, false, nil, now)<
 				保持一个占位符风格意味着 SQL 是便携的；只有驱动专属的写法（DDL 类型、upsert 语法、
 				<code>RETURNING</code>）需要单独注意。
 			</p>
+			<p>
+				<code>INSERT</code> / <code>UPDATE</code> / <code>DELETE</code> 都用同一个 <code>Exec</code>，
+				需要知道命中行数时调用 <code>Result.RowsAffected()</code>：更新或删除返回 0 表示没有匹配行，
+				重复删除不需要再查一次。
+			</p>
 
 			<h2>泛型扫描：QueryAll / QueryOne / QueryScalar</h2>
 			<p>
@@ -109,10 +114,19 @@ _, err := d.Exec(ctx, insert, "hello-matex", "Hello matex", 0, false, nil, now)<
 a, err := d.QueryOne[Article](ctx, `SELECT * FROM articles WHERE slug = ?`, slug)
 list, err := d.QueryAll[Article](ctx, `SELECT * FROM articles ORDER BY slug`)
 n, err := d.QueryScalar[int64](ctx, `SELECT COUNT(*) FROM articles`)</code></pre>
+			<p>
+				动态列用 <code>map[string]any</code>，列名就是 key；单字段与单列列表直接扫成基础类型：
+			</p>
+			<pre><code class="language-go">row, err := d.QueryOne[map[string]any](ctx, `SELECT slug, title, note FROM articles WHERE slug = ?`, slug)
+rows, err := d.QueryAll[map[string]any](ctx, `SELECT slug, title FROM articles ORDER BY slug`)
+title, err := d.QueryScalar[string](ctx, `SELECT title FROM articles WHERE slug = ?`, slug)
+slugs, err := d.QueryAll[string](ctx, `SELECT slug FROM articles ORDER BY slug`)</code></pre>
 			<p>扫描的类型转换是固定的：</p>
 			<ul>
 				<li><b>NULL</b> 进指针字段即置 nil；进 <code>sql.Null*</code> 或任何自定义
 					<code>sql.Scanner</code> 则交给该类型自己解码。</li>
+				<li><b><code>map[string]any</code></b> 不做字段转换，保留驱动返回的原始值：NULL 是
+					<code>nil</code>，MySQL 文本列可能是 <code>[]byte</code>。</li>
 				<li><b>时间列</b>是 <code>time.Time</code> 就用它；是字符串则依次按 RFC3339Nano、
 					<code>2006-01-02 15:04:05.999999999-07:00</code>、<code>2006-01-02 15:04:05</code>、
 					<code>2006-01-02</code> 解析。</li>
@@ -309,8 +323,8 @@ go run ./cmd/migrate -driver mysql  -dsn 'user:pass@tcp(localhost:3306)/matex?pa
 			<h2>相关示例</h2>
 			<ul>
 				<li>
-					<a href="../../examples/database.html">examples/database</a>：三驱动、<code>?</code>
-					占位符、泛型扫描、<code>WithTx</code>、DAO 进出事务。
+					<a href="../../examples/database.html">examples/database</a>：三驱动、CRUD、
+					struct/map/单字段/单列扫描、<code>WithTx</code> 与 savepoint、DAO 进出事务。
 				</li>
 				<li><a href="cache.html">缓存模式</a>：把回源包在 <code>cache.GetOrLoad</code> 里。</li>
 				<li><a href="testing.html">离线测试</a>：<code>dbtest.Start(t)</code> 起一个已迁移的库。</li>

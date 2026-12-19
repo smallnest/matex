@@ -216,6 +216,54 @@ func TestNullableAndScannerFields(t *testing.T) {
 	}
 }
 
+func TestMapScan(t *testing.T) {
+	ctx := t.Context()
+	d := sqliteTestDB(t)
+	if _, err := d.Exec(ctx, `CREATE TABLE t (id INTEGER PRIMARY KEY, name VARCHAR(255), note VARCHAR(255))`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(ctx, `INSERT INTO t (id, name, note) VALUES (?, ?, ?), (?, ?, ?)`,
+		1, "alice", nil, 2, "bob", "hi"); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := d.QueryAll[map[string]any](ctx, `SELECT id, name, note FROM t ORDER BY id`)
+	if err != nil {
+		t.Fatalf("query map rows: %v", err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("rows: %d, want 2", len(rows))
+	}
+	if mapText(rows[0]["name"]) != "alice" || rows[0]["note"] != nil {
+		t.Fatalf("first row = %v", rows[0])
+	}
+	if mapText(rows[1]["name"]) != "bob" || mapText(rows[1]["note"]) != "hi" {
+		t.Fatalf("second row = %v", rows[1])
+	}
+
+	one, err := d.QueryOne[map[string]any](ctx, `SELECT id, name, note FROM t WHERE id = ?`, 1)
+	if err != nil {
+		t.Fatalf("query map one: %v", err)
+	}
+	if mapText((*one)["name"]) != "alice" || (*one)["note"] != nil {
+		t.Fatalf("one = %v", *one)
+	}
+	if _, err := d.QueryOne[map[string]any](ctx, `SELECT * FROM t WHERE id = ?`, 404); !errors.Is(err, ErrNoRow) {
+		t.Fatalf("map one missing: want ErrNoRow, got %v", err)
+	}
+}
+
+func mapText(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case []byte:
+		return string(x)
+	default:
+		return ""
+	}
+}
+
 func TestWithTx(t *testing.T) {
 	ctx := t.Context()
 	d := sqliteTestDB(t)

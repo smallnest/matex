@@ -88,6 +88,7 @@ func (d *DAO) AddScore(ctx context.Context, name string, delta int64) error {
 - `d.db` 类型是 `*db.DB`；`QueryAll[T]` / `QueryOne[T]` / `QueryScalar[T]` / `Exec` 都是它的方法。
 - 字段用 `db:"col"` tag 匹配列名（缺省用字段名，大小写不敏感）；查不到的列会被忽略，`SELECT *` 安全。
 - 可空列用 `*string` / `*int64` / `sql.NullString` 等。
+- 动态列用 `QueryOne[map[string]any]` / `QueryAll[map[string]any]`（NULL 为 `nil`，MySQL 文本列可能是 `[]byte`）；单列列表可直接 `QueryAll[string]` / `QueryAll[int64]`。
 - **事务里要复用同一个 DAO，方法参数就得收 `db.Querier`**（见下）。
 
 ### 3b. 让 DAO 能在事务里跑：参数收 `db.Querier`

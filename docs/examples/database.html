@@ -4,7 +4,7 @@
 		<meta charset="utf-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1" />
 		<title>database 示例 — matex</title>
-		<meta name="description" content="examples/database：一份 SQL 跑 postgres/mysql/sqlite，QueryAll/QueryOne/QueryScalar 泛型扫描，WithTx 与 db.Querier 让 DAO 进出事务。" />
+		<meta name="description" content="examples/database：一份 SQL 跑 postgres/mysql/sqlite，CRUD 与 RowsAffected、struct/map/单字段/单列扫描、WithTx 与 savepoint、db.Querier 让 DAO 进出事务。" />
 		<link rel="stylesheet" href="../assets/site.css" />
 	</head>
 	<body data-page="examples/database">
@@ -13,8 +13,9 @@
 			<h1>database — 数据库</h1>
 			<p class="lede">
 				<code>pkg/core/db</code> 在 <code>database/sql</code> 上做一层薄封装：SQL 还是你写的 SQL，
-				但一份方言能跑三个驱动。<code>QueryOne[Article]</code> 这样的泛型辅助函数把行扫进结构体，
-				<code>WithTx</code> 管提交与回滚。这个示例默认用临时 SQLite 文件跑完所有步骤，零外部依赖。
+				但一份方言能跑三个驱动。示例覆盖最常用的场景：增删改查、<code>QueryOne[Article]</code>
+				结构体扫描、<code>QueryOne[map[string]any]</code> 动态列、单字段标量、单列列表，
+				以及 <code>WithTx</code> 的提交、回滚与嵌套 savepoint。默认用临时 SQLite 文件跑完所有步骤，零外部依赖。
 			</p>
 
 			<h2>运行</h2>
@@ -36,10 +37,11 @@ go run ./examples/database -driver mysql \
 			<h2>它演示了什么</h2>
 			<ul>
 				<li><b>三个驱动、一份 SQL</b>：SQL 里一律写 <code>?</code>，postgres 会由包自动改写成 <code>$1..$n</code>。</li>
-				<li><b>泛型扫描</b>：<code>QueryAll[T]</code> / <code>QueryOne[T]</code> / <code>QueryScalar[T]</code>，用 <code>db</code> tag 匹配列名。</li>
+				<li><b>增删改查与 <code>RowsAffected</code></b>：<code>INSERT</code> / <code>SELECT</code> / <code>UPDATE</code> / <code>DELETE</code>；重复删除返回 0，不必再查一次。</li>
+				<li><b>常见结果形态</b>：<code>struct</code>（<code>QueryOne[Article]</code> / <code>QueryAll[Article]</code>）、动态 <code>map[string]any</code>、单字段标量（<code>QueryScalar[string]</code>）与单列列表（<code>QueryAll[string]</code>）。</li>
 				<li><b>扫描的几条宽容规则</b>：多余的列被忽略（<code>SELECT *</code> 在表加列后照样能用）、<code>NULL</code> → <code>nil</code> 指针、RFC3339 字符串 → <code>time.Time</code>。</li>
 				<li><b>未命中就是 <code>db.ErrNoRow</code></b>：用 <code>errors.Is</code> 判断，而不是比较字符串。</li>
-				<li><b><code>WithTx</code> 的提交与回滚</b>：返回 nil 提交，返回 error（或 panic）自动回滚。</li>
+				<li><b><code>WithTx</code> 的提交、回滚与 savepoint</b>：返回 nil 提交，返回 error（或 panic）自动回滚；嵌套 <code>WithTx</code> 走 savepoint，内层回滚不影响外层提交。</li>
 				<li><b><code>db.Querier</code> 让 DAO 进出事务</b>：同一组 DAO 方法既能在池上调用，也能在事务里调用，且事务内的读能看到本事务自己的写。</li>
 			</ul>
 
@@ -89,8 +91,13 @@ func (articleDAO) insert(ctx context.Context, q db.Querier, a Article, now strin
 	return err
 }
 
-func (articleDAO) count(ctx context.Context, q db.Querier) (int64, error) {
-	return db.QueryScalar[int64](ctx, q, `SELECT COUNT(*) FROM articles`)
+func (articleDAO) updateViews(ctx context.Context, q db.Querier, slug string, delta int64, published bool) (int64, error) {
+	res, err := db.Exec(ctx, q,
+		`UPDATE articles SET views = views + ?, published = ? WHERE slug = ?`, delta, published, slug)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }</code></pre>
 
 			<h2>验证</h2>
@@ -99,18 +106,28 @@ func (articleDAO) count(ctx context.Context, q db.Querier) (int64, error) {
 			<pre><code class="language-text">driver = sqlite
 
 schema       OK (driver=sqlite)
-scalar       count=1
-query one    slug=hello-matex views=1 published=false note=&lt;nil&gt; updated_at=2026-…Z
+insert       2 rows
+scalar       count=2
+update       affected=1 (hello-matex views=1, published=true)
+query one    slug=hello-matex title="Hello matex" views=1 published=true note=NULL updated_at=2026-…Z
+query map    slug=hello-matex title=Hello matex views=1 note=NULL
+scalar field title="Hello matex"
+string column slugs=hello-matex,second
 no row       errors.Is(err, db.ErrNoRow) = true
-tx commit    count=3
-tx rollback  count=3 (unchanged)
-query all    3 row(s), first=hello-matex
-dao + tx     count=4 (same DAO methods, tx and pool)</code></pre>
+delete       affected=1 then 0; count=2
+tx commit    count=4
+tx rollback  count=4 (unchanged)
+savepoint    kept=true dropped=true count=6
+dao + tx     count=7 (same DAO methods, tx and pool)
+query all    7 row(s), first=hello-matex
+query maps   7 row(s), first slug=hello-matex</code></pre>
 			<p>
-				几步之间的数字是对得上的：插入 1 行 → <code>scalar count=1</code>；
-				事务里插 <code>tx-a</code>/<code>tx-b</code> 两行并提交 → <code>count=3</code>；
-				第二个事务写入 <code>tx-c</code> 后返回一个哨兵 error → 回滚，
-				<code>count</code> 仍是 3；最后 DAO 在事务里写入 <code>tx-d</code> 并提交 → <code>count=4</code>。
+				几步之间的数字是对得上的：插入 2 行 → <code>count=2</code>；<code>UPDATE</code> 命中 1 行；
+				重复删除同一行得到 <code>1</code> 再 <code>0</code>，<code>count</code> 回到 2；
+				事务里插 <code>tx-a</code>/<code>tx-b</code> 两行并提交 → <code>count=4</code>；
+				下一个事务写入 <code>tx-c</code> 后返回哨兵 error → 回滚，<code>count</code> 仍是 4；
+				嵌套事务的 savepoint 保留 <code>sp-keep</code>/<code>sp-keep-2</code>、丢弃 <code>sp-drop</code> → <code>count=6</code>；
+				最后 DAO 在事务里写入 <code>tx-d</code> 并提交 → <code>count=7</code>。
 			</p>
 			<figure class="mermaid-figure">
 				<pre class="mermaid">
@@ -141,11 +158,14 @@ flowchart TD
 				<code>result</code> 结构体里的具体数值：
 			</p>
 			<ul>
-				<li><code>InitialCount == 1</code>、<code>AfterCommit == 3</code>、<code>AfterRollback == 3</code>（<code>tx-c</code> 不能落盘）、<code>AfterDAO == 4</code>。</li>
-				<li>第一行是 <code>slug == "hello-matex"</code>、<code>views == 1</code>、<code>published == false</code>。</li>
+				<li><code>InitialCount == 2</code>、<code>UpdateAffected == 1</code>、<code>AfterCommit == 4</code>、<code>AfterRollback == 4</code>（<code>tx-c</code> 不能落盘）、<code>AfterSavepoint == 6</code>、<code>AfterDAO == 7</code>。</li>
+				<li>第一行是 <code>slug == "hello-matex"</code>、<code>views == 1</code>、<code>published == true</code>（<code>UPDATE</code> 之后）。</li>
 				<li><code>Note == nil</code>——SQL 里的 NULL 扫成了 nil 指针。</li>
 				<li><code>UpdatedAt</code> 非零——VARCHAR 里的 RFC3339 字符串扫成了 <code>time.Time</code>。</li>
-				<li><code>len(All) == 3</code> 且第一条是 <code>hello-matex</code>（按 slug 排序）。</li>
+				<li><code>MapOne</code> 的 <code>title</code>/<code>slug</code>/<code>views</code>/<code>note</code> 与结构体一致，NULL 仍是 <code>nil</code>。</li>
+				<li><code>TitleScalar == "Hello matex"</code>、<code>SlugColumn == ["hello-matex", "second"]</code>；<code>DeleteAffected == 1</code>、<code>DeleteAgain == 0</code>、<code>AfterDelete == 2</code>。</li>
+				<li>savepoint 标志为真：<code>sp-keep</code> 存在、<code>sp-drop</code> 不存在。</li>
+				<li><code>len(All) == 7</code> 且第一条是 <code>hello-matex</code>（按 slug 排序）；<code>len(MapAll) == 7</code> 且首行 slug 相同。</li>
 			</ul>
 			<p>设置 <code>DB_TEST_DRIVER</code> / <code>DB_TEST_DSN</code> 可以让同一个测试跑在真库上。</p>
 			<pre><code class="language-bash">go test ./examples/database</code></pre>

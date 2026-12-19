@@ -10,7 +10,7 @@
 | [errors](errors/) | 错误模型 `errs`：Kind → HTTP 状态、业务 code、Wrap 不泄露细节 | 无 | `go run ./examples/errors` |
 | [clock](clock/) | `clock`：从上下文取当前时间，`clock.WithFake` 让测试秒级跳过长周期过期 | 无 | `go run ./examples/clock` |
 | [validate](validate/) | `validate`：结构体绑定与规则校验（`Bind`/`Validate`、`typePlan` 缓存、`transform` 标签） | 无 | `go run ./examples/validate` |
-| [database](database/) | `db`：三驱动、`?` 占位符、`QueryAll/One/Scalar` 泛型扫描、`WithTx`、`Querier`（DAO 进出事务） | 默认纯 Go SQLite | `go run ./examples/database` |
+| [database](database/) | `db`：三驱动、CRUD、struct/map/单字段/单列扫描、事务与 savepoint、`Querier`（DAO 进出事务） | 默认纯 Go SQLite | `go run ./examples/database` |
 | [cache](cache/) | `cache`：cache-aside、并发 miss 合并（防击穿）、TTL 抖动（防雪崩）、写后失效 | Redis | `make dev && go run ./examples/cache` |
 | [http](http/) | `httpx`：路由、handler 约定、响应封套、错误映射、`HandleRaw`、中间件槽 | 无 | `go run ./examples/http` |
 | [auth](auth/) | `auth`：Bearer token 验签（HMAC/JWKS）、分级授权、`Principal` 进 ctx | 无 | `go run ./examples/auth` |

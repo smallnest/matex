@@ -2,6 +2,13 @@
 
 `pkg/core/db` 在 `database/sql` 上做薄封装：**SQL 还是 SQL**，一个方言跑三个驱动。
 
+示例覆盖最常用的数据库场景：
+
+- 增删改查：`INSERT` / `QueryOne` / `QueryAll` / `UPDATE` / `DELETE`，并检查 `RowsAffected`
+- 结果形态：`struct`、`map[string]any`、单字段标量、单列列表
+- 数据边界：`NULL` -> `nil` 指针、时间字符串 -> `time.Time`、多余列忽略
+- 事务：提交、回滚、嵌套 savepoint，以及同一份 DAO 在连接池和事务里复用
+
 ## 运行
 
 ```sh
@@ -41,10 +48,31 @@ type Article struct {
 a, err := d.QueryOne[Article](ctx, `SELECT * FROM articles WHERE slug = ?`, slug)
 list, err := d.QueryAll[Article](ctx, `SELECT * FROM articles ORDER BY slug`)
 n, err := d.QueryScalar[int64](ctx, `SELECT COUNT(*) FROM articles`)
+
+// 动态列 / 临时报表：列名做 map key，NULL 保持 nil
+row, err := d.QueryOne[map[string]any](ctx, `SELECT slug, title, note FROM articles WHERE slug = ?`, slug)
+rows, err := d.QueryAll[map[string]any](ctx, `SELECT slug, title FROM articles ORDER BY slug`)
+
+// 单字段 / 单列列表
+title, err := d.QueryScalar[string](ctx, `SELECT title FROM articles WHERE slug = ?`, slug)
+slugs, err := d.QueryAll[string](ctx, `SELECT slug FROM articles ORDER BY slug`)
 ```
 
 `db` tag 匹配列名（缺省用字段名，大小写不敏感）；**多余的列直接忽略**，
 所以 `SELECT *` 在表加列后不会炸。`*T` 指针和 `sql.Null*` 都支持。
+`map[string]any` 保留驱动返回的原始值：NULL 是 `nil`，MySQL 文本列可能是 `[]byte`。
+
+### 增删改查与 RowsAffected
+
+```go
+_, err := d.Exec(ctx, `INSERT INTO articles (slug, title, updated_at) VALUES (?, ?, ?)`, slug, title, now)
+
+res, err := d.Exec(ctx, `UPDATE articles SET views = views + 1 WHERE slug = ?`, slug)
+affected, _ := res.RowsAffected() // 0 表示没有匹配行
+
+res, err = d.Exec(ctx, `DELETE FROM articles WHERE slug = ?`, slug)
+affected, _ = res.RowsAffected() // 重复删除得到 0，不需要再查一次
+```
 
 ### 事务
 
@@ -57,6 +85,23 @@ err := d.WithTx(ctx, func(ctx context.Context, tx *db.Tx) error {
 		return err
 	}
 	return nil // nil 提交；返回 error（或 panic）自动回滚
+})
+```
+
+嵌套 `WithTx` 走 savepoint：内层返回 error 只撤销内层写入，外层可以继续提交。
+
+```go
+err := d.WithTx(ctx, func(ctx context.Context, tx *db.Tx) error {
+	_, _ = tx.Exec(ctx, `INSERT INTO articles (...) VALUES (...)`)
+	innerErr := d.WithTx(ctx, func(ctx context.Context, inner *db.Tx) error {
+		_, _ = inner.Exec(ctx, `INSERT INTO articles (...) VALUES (...)`)
+		return errRejected // 只回滚这段 savepoint
+	})
+	if !errors.Is(innerErr, errRejected) {
+		return innerErr
+	}
+	_, err := tx.Exec(ctx, `INSERT INTO articles (...) VALUES (...)`)
+	return err // 外层提交
 })
 ```
 

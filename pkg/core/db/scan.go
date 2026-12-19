@@ -10,10 +10,11 @@ import (
 )
 
 var (
-	timeType      = reflect.TypeFor[time.Time]()
-	timePtrType   = reflect.TypeFor[*time.Time]()
-	scannerType   = reflect.TypeFor[sql.Scanner]()
-	structColMaps sync.Map // reflect.Type -> map[string][]int
+	timeType         = reflect.TypeFor[time.Time]()
+	timePtrType      = reflect.TypeFor[*time.Time]()
+	mapStringAnyType = reflect.TypeFor[map[string]any]()
+	scannerType      = reflect.TypeFor[sql.Scanner]()
+	structColMaps    sync.Map // reflect.Type -> map[string][]int
 )
 
 func structFieldMap(t reflect.Type) map[string][]int {
@@ -69,6 +70,23 @@ func isDirectScanType(t reflect.Type) bool {
 
 func scanAll[T any](rows *sql.Rows) ([]T, error) {
 	t := reflect.TypeFor[T]()
+	if t == mapStringAnyType {
+		cols, err := rows.Columns()
+		if err != nil {
+			return nil, err
+		}
+		var out []T
+		for rows.Next() {
+			m, err := scanMapRow(rows, cols)
+			if err != nil {
+				return nil, err
+			}
+			var row T
+			reflect.ValueOf(&row).Elem().Set(reflect.ValueOf(m))
+			out = append(out, row)
+		}
+		return out, rows.Err()
+	}
 	if isDirectScanType(t) {
 		var out []T
 		for rows.Next() {
@@ -104,6 +122,19 @@ func scanAll[T any](rows *sql.Rows) ([]T, error) {
 
 func scanOne[T any](rows *sql.Rows) (*T, error) {
 	t := reflect.TypeFor[T]()
+	if t == mapStringAnyType {
+		cols, err := rows.Columns()
+		if err != nil {
+			return nil, err
+		}
+		m, err := scanMapRow(rows, cols)
+		if err != nil {
+			return nil, err
+		}
+		var row T
+		reflect.ValueOf(&row).Elem().Set(reflect.ValueOf(m))
+		return &row, nil
+	}
 	if isDirectScanType(t) {
 		var v T
 		if err := scanDirect(rows, &v, t); err != nil {
@@ -125,6 +156,22 @@ func scanOne[T any](rows *sql.Rows) (*T, error) {
 		return nil, fmt.Errorf("db: scan: %w", err)
 	}
 	return &row, nil
+}
+
+func scanMapRow(rows *sql.Rows, cols []string) (map[string]any, error) {
+	values := make([]any, len(cols))
+	dest := make([]any, len(cols))
+	for i := range values {
+		dest[i] = &values[i]
+	}
+	if err := rows.Scan(dest...); err != nil {
+		return nil, fmt.Errorf("db: scan: %w", err)
+	}
+	row := make(map[string]any, len(cols))
+	for i, col := range cols {
+		row[col] = values[i]
+	}
+	return row, nil
 }
 
 func scanDirect[T any](rows *sql.Rows, dst *T, t reflect.Type) error {

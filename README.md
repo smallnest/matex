@@ -65,7 +65,7 @@ skills/                   AI skill（matex-* 前缀）
 | `examples/errors` | 错误模型：Kind → 状态码、业务 code、Wrap | 无 |
 | `examples/clock` | 可控时钟：`clock.Now(ctx)` 与离线测试 `clock.WithFake` | 无 |
 | `examples/validate` | 输入校验：`typePlan` 缓存、`Bind`/`Query`/`Validate`、`transform` | 无 |
-| `examples/database` | 数据库：三驱动、`?` 占位符、泛型扫描、事务、`Querier`（DAO 进出事务） | 默认纯 Go SQLite |
+| `examples/database` | 数据库：三驱动、CRUD、struct/map/单字段/单列扫描、事务与 savepoint、`Querier`（DAO 进出事务） | 默认纯 Go SQLite |
 | `examples/cache` | 缓存模式：防击穿（并发 miss 合并）、TTL 抖动防雪崩、写后失效 | Redis |
 | `examples/http` | Web 层：路由、handler 约定、错误映射、中间件槽、`HandleRaw` | 无 |
 | `examples/auth` | 认证：Bearer 验签（HMAC/JWKS）、分级授权、`Principal` 进 ctx | 无 |
