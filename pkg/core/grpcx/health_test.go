@@ -66,36 +66,31 @@ func TestHealthCanBeDisabled(t *testing.T) {
 // TestReflectionIsOptIn: reflection publishes the service surface, so it
 // must stay off unless asked for.
 func TestReflectionIsOptIn(t *testing.T) {
-	list := func(conn *grpc.ClientConn) error {
-		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	// reflectionAnswered reports whether the server actually served a
+	// ListServices request. With reflection off the call fails somewhere —
+	// stream creation, Send, or Recv — and where it fails is timing
+	// dependent, so any failure means "not serving".
+	reflectionAnswered := func(conn *grpc.ClientConn) bool {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		stream, err := grpc_reflection_v1.NewServerReflectionClient(conn).ServerReflectionInfo(ctx)
 		if err != nil {
-			return nil // the v1 reflection method is absent
+			return false
 		}
-		return stream.Send(&grpc_reflection_v1.ServerReflectionRequest{
+		defer func() { _ = stream.CloseSend() }()
+		if err := stream.Send(&grpc_reflection_v1.ServerReflectionRequest{
 			MessageRequest: &grpc_reflection_v1.ServerReflectionRequest_ListServices{ListServices: ""},
-		})
+		}); err != nil {
+			return false
+		}
+		_, err = stream.Recv()
+		return err == nil
 	}
 
-	if err := list(startTestServer(t, Config{Addr: "127.0.0.1:0"})); err != nil {
-		t.Fatalf("reflection answered although it is off: %v", err)
+	if reflectionAnswered(startTestServer(t, Config{Addr: "127.0.0.1:0"})) {
+		t.Fatal("reflection answered although it is off")
 	}
-
-	conn := startTestServer(t, Config{Addr: "127.0.0.1:0", Reflection: true})
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	stream, err := grpc_reflection_v1.NewServerReflectionClient(conn).ServerReflectionInfo(ctx)
-	if err != nil {
-		t.Fatalf("reflection stream: %v", err)
+	if !reflectionAnswered(startTestServer(t, Config{Addr: "127.0.0.1:0", Reflection: true})) {
+		t.Fatal("reflection did not answer although it is on")
 	}
-	if err := stream.Send(&grpc_reflection_v1.ServerReflectionRequest{
-		MessageRequest: &grpc_reflection_v1.ServerReflectionRequest_ListServices{ListServices: ""},
-	}); err != nil {
-		t.Fatalf("send on reflection stream: %v", err)
-	}
-	if _, err := stream.Recv(); err != nil {
-		t.Fatalf("recv on reflection stream: %v", err)
-	}
-	_ = stream.CloseSend()
 }

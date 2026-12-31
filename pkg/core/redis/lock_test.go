@@ -44,7 +44,7 @@ func TestLockBlocksUntilReleased(t *testing.T) {
 	if err != nil {
 		t.Fatalf("A acquire: %v", err)
 	}
-	defer a.Release(ctx)
+	defer func() { _ = a.Release(ctx) }()
 
 	// B waits on a second client: same-client Lock is reentrancy by
 	// design (it shares the Locker and returns at once).
@@ -157,7 +157,7 @@ func TestLockRenewKeepsTTL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.Release(ctx)
+	defer func() { _ = l.Release(ctx) }()
 
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {

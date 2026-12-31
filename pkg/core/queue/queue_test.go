@@ -406,7 +406,7 @@ func TestDefaultTriesIsOne(t *testing.T) {
 	if _, err := q.Dispatch(t.Context(), Failing{ID: 1}); err != nil {
 		t.Fatal(err)
 	}
-	q.RunOnce(t.Context(), WorkerOptions{})
+	_, _ = q.RunOnce(t.Context(), WorkerOptions{})
 	if n, _ := q.RunOnce(t.Context(), WorkerOptions{}); n != 0 {
 		t.Fatal("a job without OnTries was retried")
 	}
@@ -591,7 +591,7 @@ func TestWorkRunsUntilCancelled(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() {
-		q.Work(ctx, WorkerOptions{Sleep: time.Millisecond, Concurrency: 2})
+		_ = q.Work(ctx, WorkerOptions{Sleep: time.Millisecond, Concurrency: 2})
 		close(done)
 	}()
 	if _, err := q.DispatchMany(t.Context(), units(5)); err != nil {
@@ -628,8 +628,17 @@ func TestWorkKeepsRunningAfterAFailingJob(t *testing.T) {
 	resetFixtures()
 	q, _ := setup(t)
 	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	go q.Work(ctx, WorkerOptions{Sleep: time.Millisecond})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = q.Work(ctx, WorkerOptions{Sleep: time.Millisecond})
+	}()
+	// Stop the worker and wait for it before the test ends: a still-running
+	// goroutine races the SQLite TempDir cleanup and leaves files behind.
+	defer func() {
+		cancel()
+		<-done
+	}()
 	for _, j := range []Job{Failing{ID: 1}, Unit{ID: 2}} {
 		if _, err := q.Dispatch(t.Context(), j); err != nil {
 			t.Fatal(err)
@@ -656,7 +665,7 @@ func TestFailedRetryForgetPrune(t *testing.T) {
 	if _, err := q.Dispatch(t.Context(), Failing{ID: 2}); err != nil {
 		t.Fatal(err)
 	}
-	q.RunOnce(t.Context(), WorkerOptions{})
+	_, _ = q.RunOnce(t.Context(), WorkerOptions{})
 	failed, err := q.Failed(t.Context(), 10)
 	if err != nil || len(failed) != 2 {
 		t.Fatalf("failed = %d, %v", len(failed), err)
@@ -735,7 +744,7 @@ func TestBatchSuccessRunsOnSuccessOnce(t *testing.T) {
 		t.Fatalf("pending/total = %d/%d, want 3/3", b.Pending(), b.Total)
 	}
 
-	q.RunOnce(t.Context(), WorkerOptions{Once: true})
+	_, _ = q.RunOnce(t.Context(), WorkerOptions{Once: true})
 	got, _ := q.FindBatch(t.Context(), b.ID)
 	if got.Pending() != 2 {
 		t.Fatalf("pending after one job = %d, want 2", got.Pending())
@@ -823,7 +832,7 @@ func TestBatchDispatchInsideTxRunsAfterCommit(t *testing.T) {
 	if n, _ := q.Count(t.Context(), DefaultQueue, StatusPending); n != 1 {
 		t.Fatalf("batch dispatched inside a committed tx: %d pending, want 1", n)
 	}
-	q.RunOnce(t.Context(), WorkerOptions{})
+	_, _ = q.RunOnce(t.Context(), WorkerOptions{})
 	if ran.Load() != 1 {
 		t.Fatal("OnSuccess did not run after the batch finished")
 	}
@@ -1320,7 +1329,9 @@ func TestShutdownReleasesJobWithoutConsumingAttempt(t *testing.T) {
 	}()
 	<-started
 	cancel()
-	<-done
+	if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("Work returned %v after cancel", err)
+	}
 
 	type rowState struct {
 		Status   string `db:"status"`

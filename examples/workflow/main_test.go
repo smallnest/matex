@@ -28,7 +28,7 @@ func newService(t *testing.T) (*workflowService, http.Handler) {
 		t.Fatalf("start runner: %v", err)
 	}
 	t.Cleanup(svc.stop)
-	srv := httpx.New(httpx.Config{Timeout: 3 * time.Second})
+	srv := httpx.New(httpx.Config{Timeout: 10 * time.Second})
 	if err := svc.BuildRouter(srv); err != nil {
 		t.Fatalf("build router: %v", err)
 	}

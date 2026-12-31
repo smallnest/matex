@@ -33,6 +33,12 @@ type Config struct {
 	Jitter time.Duration
 }
 
+// ttl returns the base TTL minus a random slice of the configured jitter, so
+// entries written together do not all expire together. The jitter is capped at
+// half the TTL, keeping the effective TTL in [ttl/2, ttl): an uncapped jitter
+// can push an entry to a near-zero expiry, which Redis reads as "delete
+// immediately", defeating the cache for exactly the entries that were written
+// in a burst.
 func (c Config) ttl() time.Duration {
 	ttl := c.TTL
 	if ttl <= 0 {
@@ -42,8 +48,8 @@ func (c Config) ttl() time.Duration {
 		return ttl
 	}
 	jitter := min(c.Jitter, ttl/2)
-	if c.Jitter < ttl {
-		jitter = c.Jitter
+	if jitter <= 0 {
+		return ttl
 	}
 	return ttl - time.Duration(rand.Int64N(int64(jitter)))
 }

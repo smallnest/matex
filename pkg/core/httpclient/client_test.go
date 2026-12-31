@@ -511,7 +511,7 @@ func TestLines(t *testing.T) {
 
 func TestPackageLevelHelpers(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		fmt.Fprintf(w, `"%s %s"`, r.Method, r.URL.Path)
+		_, _ = fmt.Fprintf(w, `"%s %s"`, r.Method, r.URL.Path)
 	}))
 	t.Cleanup(srv.Close)
 

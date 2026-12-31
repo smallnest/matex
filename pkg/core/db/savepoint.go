@@ -17,8 +17,8 @@ type poolTx struct {
 	*sql.Tx
 }
 
-func (p poolTx) commit() error   { return p.Tx.Commit() }
-func (p poolTx) rollback() error { return p.Tx.Rollback() }
+func (p poolTx) commit() error   { return p.Commit() }
+func (p poolTx) rollback() error { return p.Rollback() }
 
 type savepointTx struct {
 	tx   txHandle

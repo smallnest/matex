@@ -83,12 +83,12 @@ func TestSQLitePragmasApplyToEveryPooledConnection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn1.Close()
+	defer func() { _ = conn1.Close() }()
 	conn2, err := d.SQL().Conn(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn2.Close()
+	defer func() { _ = conn2.Close() }()
 
 	for i, conn := range []*sql.Conn{conn1, conn2} {
 		var foreignKeys, busyTimeout int

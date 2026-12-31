@@ -66,7 +66,7 @@ func main() {
 	if err != nil {
 		fatalf("ChatStream: %v", err)
 	}
-	defer stream.Close()
+	defer func() { _ = stream.Close() }()
 	for stream.Next() {
 		ev := stream.Event()
 		switch ev.Kind {

@@ -197,13 +197,6 @@ func fromNanoPtr(p *int64) time.Time {
 	return time.Unix(0, *p).UTC()
 }
 
-func nullableStr(s string) *string {
-	if s == "" {
-		return nil
-	}
-	return &s
-}
-
 func encodeAttrs(m map[string]string) string {
 	if len(m) == 0 {
 		return "{}"
@@ -480,7 +473,7 @@ func (s *DBStore) Resume(ctx context.Context, id, name, value string, now time.T
 			if Status(r.Status) == StepWaiting && Kind(r.Kind) == KindWait {
 				openWait = r.Name
 			}
-			if r.Name == name && !(Kind(r.Kind) == KindWait && Status(r.Status) == StepWaiting) {
+			if r.Name == name && (Kind(r.Kind) != KindWait || Status(r.Status) != StepWaiting) {
 				return nil
 			}
 		}

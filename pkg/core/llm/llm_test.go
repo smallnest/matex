@@ -484,7 +484,7 @@ func TestChatUnsupportedProtocol(t *testing.T) {
 // stream.Err() is a failure.
 func drain(t *testing.T, s *Stream) []Event {
 	t.Helper()
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 	var out []Event
 	for s.Next() {
 		out = append(out, s.Event())
@@ -657,7 +657,7 @@ func TestGeminiStreamUsesStreamEndpoint(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 	if !s.Next() { // one text event
 		t.Fatalf("expected text event, err=%v", s.Err())
 	}
@@ -714,7 +714,7 @@ func TestStreamIsNotCutByClientTimeout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 	ticks := 0
 	start := time.Now()
 	for s.Next() {

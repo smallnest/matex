@@ -145,8 +145,11 @@ func (s *workflowService) checkout(ctx context.Context, r *http.Request) (any, e
 		return nil, err
 	}
 	// Start returns once the run is stored; the runner advances it on its
-	// next poll. The budget allows retry backoffs and polling.
-	info, err := s.wait(ctx, res.ID, max(4*s.cfg.RetryBackoff+5*s.cfg.PollInterval, 500*time.Millisecond))
+	// next poll. Budget generously: the first query on a loaded box can take
+	// hundreds of milliseconds, and this wait is a deadline rather than a
+	// delay, so headroom costs nothing in the fast path. The request context
+	// still bounds the wait.
+	info, err := s.wait(ctx, res.ID, max(4*s.cfg.RetryBackoff+5*s.cfg.PollInterval, 10*time.Second))
 	if err != nil {
 		return nil, err
 	}

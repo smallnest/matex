@@ -34,8 +34,9 @@ func TestCompact(t *testing.T) {
 	if len(c) != 32 {
 		t.Fatalf("NewCompact = %q, want 32 hex characters", c)
 	}
+	isHex := func(r rune) bool { return ('0' <= r && r <= '9') || ('a' <= r && r <= 'f') }
 	for _, r := range c {
-		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
+		if !isHex(r) {
 			t.Fatalf("NewCompact = %q, want hex only", c)
 		}
 	}

@@ -474,11 +474,7 @@ func (r *Run) replayFail(msg string) error {
 }
 
 func stepTypeKey[T any]() string {
-	t := reflect.TypeFor[T]()
-	if t == nil {
-		return "any"
-	}
-	return t.String()
+	return reflect.TypeFor[T]().String()
 }
 
 func encodeJSON(v any) (string, error) {

@@ -5,8 +5,6 @@ import (
 	"testing"
 	"time"
 
-	goredis "github.com/redis/go-redis/v9"
-
 	"github.com/smallnest/matex/pkg/core/redis"
 	"github.com/smallnest/matex/pkg/core/redistest"
 )
@@ -28,9 +26,12 @@ func twoClients(t *testing.T) (first, second *redis.Client) {
 	t.Helper()
 	addr := redistest.Addr(t)
 	open := func() *redis.Client {
-		g := goredis.NewClient(&goredis.Options{Addr: addr})
-		t.Cleanup(func() { _ = g.Close() })
-		return redis.New(g)
+		c, err := redis.Open(redis.Config{Addr: addr, DialTimeout: 2 * time.Second})
+		if err != nil {
+			t.Fatalf("open redis %s: %v", addr, err)
+		}
+		t.Cleanup(func() { _ = c.Close() })
+		return c
 	}
 	return open(), open()
 }
@@ -141,7 +142,7 @@ func TestLockBlocksUntilReleased(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer h.Release(ctx)
+	defer func() { _ = h.Release(ctx) }()
 
 	acquired := make(chan struct{})
 	go func() {
@@ -179,7 +180,7 @@ func TestLockRenewsLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer l.Release(ctx)
+	defer func() { _ = l.Release(ctx) }()
 
 	// Hold well past the TTL: the watchdog re-arms the lease, so the key
 	// outlives it and no outsider may slip in.

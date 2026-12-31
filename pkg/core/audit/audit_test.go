@@ -28,7 +28,7 @@ func TestDefaultSinkLogsEveryField(t *testing.T) {
 	buf := captureLogs(t)
 
 	ctx := obs.WithTraceID(context.Background(), "trace-1")
-	Record(ctx, Event{Actor: "user-7", Action: "order.refund", Resource: "order/42", Result: Success})
+	_ = Record(ctx, Event{Actor: "user-7", Action: "order.refund", Resource: "order/42", Result: Success})
 
 	var line map[string]any
 	if err := jsonx.Unmarshal(buf.Bytes(), &line); err != nil {
@@ -54,7 +54,7 @@ func TestDefaultSinkLogsEveryField(t *testing.T) {
 
 func TestDetailAndFailureResult(t *testing.T) {
 	buf := captureLogs(t)
-	Record(context.Background(), Event{
+	_ = Record(context.Background(), Event{
 		Actor: "admin", Action: "user.delete", Resource: "user/9", Result: Failure,
 		Detail: map[string]string{"reason": "not the owner"},
 	})
@@ -75,7 +75,7 @@ func TestSetSinkRoutes(t *testing.T) {
 	t.Cleanup(func() { SetSink(nil) })
 
 	when := time.Unix(1700000000, 0)
-	Record(obs.WithTraceID(context.Background(), "trace-2"), Event{At: when, Actor: "a", Action: "x", Result: Success})
+	_ = Record(obs.WithTraceID(context.Background(), "trace-2"), Event{At: when, Actor: "a", Action: "x", Result: Success})
 	if len(got) != 1 {
 		t.Fatalf("sink saw %d events, want 1", len(got))
 	}
@@ -89,7 +89,7 @@ func TestSetSinkRoutes(t *testing.T) {
 
 	// nil restores the log sink.
 	SetSink(nil)
-	Record(context.Background(), Event{Actor: "a", Action: "x", Result: Success})
+	_ = Record(context.Background(), Event{Actor: "a", Action: "x", Result: Success})
 	if buf.Len() == 0 {
 		t.Fatal("SetSink(nil) did not restore the default log sink")
 	}

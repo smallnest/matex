@@ -94,7 +94,10 @@ func RequiredIf[T comparable](goField string, value T) Rule {
 				return true
 			}
 			v, match := coerceComparable[T](other)
-			return !(match && v == value && f.Empty)
+			if !match || v != value {
+				return true
+			}
+			return !f.Empty
 		},
 	}
 }
@@ -236,8 +239,7 @@ var UUID = textRule("uuid", func(s string) bool {
 		if i == 8 || i == 13 || i == 18 || i == 23 {
 			continue
 		}
-		c := s[i]
-		if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F') {
+		if !isHexDigit(s[i]) {
 			return false
 		}
 	}
@@ -609,4 +611,9 @@ func coerceComparable[T comparable](v any) (T, bool) {
 		return rv.Convert(target).Interface().(T), true
 	}
 	return zero, false
+}
+
+// isHexDigit reports whether c is an ASCII hex digit.
+func isHexDigit(c byte) bool {
+	return '0' <= c && c <= '9' || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F'
 }

@@ -2,7 +2,6 @@ package auth
 
 import (
 	"context"
-	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rsa"
@@ -224,7 +223,7 @@ func (k jwk) publicKey() (any, error) {
 		return &rsa.PublicKey{N: n, E: e}, nil
 
 	case "EC":
-		curve, ecdhCurve, err := namedCurve(k.Crv)
+		curve, err := namedCurve(k.Crv)
 		if err != nil {
 			return nil, err
 		}
@@ -245,30 +244,25 @@ func (k jwk) publicKey() (any, error) {
 		copy(uncompressed[1+coordLen-len(xb):1+coordLen], xb)
 		copy(uncompressed[1+2*coordLen-len(yb):], yb)
 
-		if _, err := ecdhCurve.NewPublicKey(uncompressed); err != nil {
-			return nil, err
-		}
-		return &ecdsa.PublicKey{
-			Curve: curve,
-			X:     new(big.Int).SetBytes(uncompressed[1 : 1+coordLen]),
-			Y:     new(big.Int).SetBytes(uncompressed[1+coordLen:]),
-		}, nil
+		// ParseUncompressedPublicKey validates the point lies on the curve,
+		// replacing the deprecated hand-built X/Y coordinates.
+		return ecdsa.ParseUncompressedPublicKey(curve, uncompressed)
 
 	default:
 		return nil, fmt.Errorf("unsupported jwk kty %q", k.Kty)
 	}
 }
 
-func namedCurve(crv string) (elliptic.Curve, ecdh.Curve, error) {
+func namedCurve(crv string) (elliptic.Curve, error) {
 	switch crv {
 	case "P-256":
-		return elliptic.P256(), ecdh.P256(), nil
+		return elliptic.P256(), nil
 	case "P-384":
-		return elliptic.P384(), ecdh.P384(), nil
+		return elliptic.P384(), nil
 	case "P-521":
-		return elliptic.P521(), ecdh.P521(), nil
+		return elliptic.P521(), nil
 	default:
-		return nil, nil, fmt.Errorf("unsupported EC curve %q", crv)
+		return nil, fmt.Errorf("unsupported EC curve %q", crv)
 	}
 }
 

@@ -294,7 +294,7 @@ func (r *Request) attempt(ctx context.Context, p *preparedRequest, attemptNum in
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	b, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
 	reqID := resp.Header.Get("X-Request-ID")
@@ -463,7 +463,7 @@ func (r *Request) Lines(fn func(line []byte) error) error {
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 0, 64<<10), maxLine)

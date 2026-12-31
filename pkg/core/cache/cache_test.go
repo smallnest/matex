@@ -249,6 +249,26 @@ func TestZeroConfigUsesTheDefaultTTL(t *testing.T) {
 	}
 }
 
+// TestJitterCapsAtHalfTTL: a jitter between half and the full TTL is capped
+// at half, so the effective TTL never drops below ttl/2.
+func TestJitterCapsAtHalfTTL(t *testing.T) {
+	cfg := Config{TTL: time.Minute, Jitter: 50 * time.Second}
+	for i := 0; i < 200; i++ {
+		if got := cfg.ttl(); got < 30*time.Second || got > time.Minute {
+			t.Fatalf("ttl = %v, want within [30s, 1m]", got)
+		}
+	}
+}
+
+// TestJitterTinyTTLDoesNotPanic: a TTL under 2ns halves to a zero jitter
+// window; the base TTL is returned instead of panicking in rand.Int64N(0).
+func TestJitterTinyTTLDoesNotPanic(t *testing.T) {
+	cfg := Config{TTL: time.Nanosecond, Jitter: time.Hour}
+	if got := cfg.ttl(); got != time.Nanosecond {
+		t.Fatalf("ttl = %v, want %v", got, time.Nanosecond)
+	}
+}
+
 func TestKey(t *testing.T) {
 	cases := []struct {
 		parts []any

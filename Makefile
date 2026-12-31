@@ -58,7 +58,8 @@ vet: ## 静态检查
 	go vet ./...
 
 .PHONY: lint
-lint: ## golangci-lint（需 make tools）
+lint: ## golangci-lint（与 GitHub CI 的 lint job 一致；需 make tools）
+	@command -v $(GOLANGCI_LINT) >/dev/null 2>&1 || { echo "golangci-lint 未找到（$(GOLANGCI_LINT)）；请先运行: make tools"; exit 1; }
 	$(GOLANGCI_LINT) run
 
 .PHONY: test
@@ -75,7 +76,7 @@ cover: ## 覆盖率报告
 	go tool cover -html=coverage.out
 
 .PHONY: ci
-ci: ## 与 CI 一致的校验
+ci: lint ## 与 CI 一致的校验（lint + vet + test-short + build）
 	go vet ./...
 	go test -short -race -count=1 ./...
 	go build ./...
